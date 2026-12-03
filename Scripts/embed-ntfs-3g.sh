@@ -149,25 +149,32 @@ while :; do
     # strings must end up in COPIED so both get rewritten, but the file itself
     # is copied once — the basename is the identity here, since that is also
     # what the flat Frameworks layout keys on.
+    #
+    # Keyed on this run's list, not on the file being in Frameworks already:
+    # an incremental build keeps the previous build's copy, whose load commands
+    # were rewritten then and would never be rewritten again.
     name="$(basename "$pending")"
+    already_copied=0
+    for done_path in $(printf '%s' "$COPIED"); do
+        [ "$(basename "$done_path")" = "$name" ] && already_copied=1
+    done
     COPIED="$COPIED$pending
 "
-    if [ -f "$FRAMEWORKS_DIR/$name" ]; then
-        continue
-    fi
+    [ "$already_copied" = "1" ] && continue
     install -m 755 "$pending" "$FRAMEWORKS_DIR/$name"
     enqueue "$FRAMEWORKS_DIR/$name"
 done
 
-# Rewrite the load commands. Executables sit in Contents/Helpers and the
-# libraries in Contents/Frameworks, so @executable_path/../Frameworks is right
-# for both — and for the libraries it stays right regardless of which of the
-# three executables loaded them, which @loader_path would not.
+# Rewrite the load commands to @rpath. Two kinds of executable load these
+# libraries from two depths — the helpers in Contents/Helpers and the FSKit
+# module deep inside Contents/Extensions — so a path relative to the
+# executable can't serve both; each sets an rpath to Contents/Frameworks
+# instead (the module through LD_RUNPATH_SEARCH_PATHS in project.yml).
 rewrite() {
     local target="$1" original name
     for original in $(printf '%s' "$COPIED"); do
         name="$(basename "$original")"
-        install_name_tool -change "$original" "@executable_path/../Frameworks/$name" "$target" 2>/dev/null || true
+        install_name_tool -change "$original" "@rpath/$name" "$target" 2>/dev/null || true
     done
 }
 
@@ -175,13 +182,29 @@ for library in "$FRAMEWORKS_DIR"/*; do
     [ -f "$library" ] || continue
     # The install name is what *dependents* record, so it has to be fixed
     # before anything is signed, not just the outgoing -change entries.
-    install_name_tool -id "@executable_path/../Frameworks/$(basename "$library")" "$library"
+    install_name_tool -id "@rpath/$(basename "$library")" "$library"
     rewrite "$library"
 done
 
 for binary in "${BINARIES[@]}"; do
     rewrite "$HELPERS_DIR/$binary"
+    install_name_tool -add_rpath "@executable_path/../Frameworks" "$HELPERS_DIR/$binary"
 done
+
+# The FSKit module links the keg's libntfs-3g by absolute path at build time.
+# Debug builds split its code into a .debug.dylib, so every Mach-O in the
+# module's MacOS directory is rewritten, not just the main executable.
+FSMODULE="$CONTENTS/Extensions/AppNTFSFileSystem.appex"
+if [ -d "$FSMODULE" ]; then
+    for target in "$FSMODULE/Contents/MacOS/"*; do
+        [ -f "$target" ] && rewrite "$target"
+    done
+    # The libraries must exist whenever the module does, or it dies in dyld.
+    if [ ! -f "$FRAMEWORKS_DIR/libntfs-3g.91.dylib" ]; then
+        echo "error: the FSKit module is embedded but libntfs-3g was not"
+        exit 1
+    fi
+fi
 
 # install_name_tool invalidates the existing signature, and a stale-signed
 # Mach-O inside a signed bundle is killed on launch. Re-sign everything that
@@ -197,17 +220,40 @@ IDENTITY="${EXPANDED_CODE_SIGN_IDENTITY:--}"
 #     Reason: … not valid for use in process: mapping process and mapped
 #     file (non-platform) have different Team IDs
 #
-# With a real identity both sides are signed by the same team and it passes —
-# and it is required for notarization, so it stays on wherever it can work.
+# With a real identity our own libraries pass — and the hardened runtime is
+# required for notarization, so it stays on wherever it can work.
+#
+# libfuse is the exception: it is signed by macFUSE's Team ID, never ours, so
+# library validation rejects it and ntfs-3g dies in dyld before main. The
+# executables opt out of library validation via ntfs-3g.entitlements (the
+# release workflow's re-sign passes the same file).
 HARDENED_RUNTIME_FLAGS="--options runtime"
+HELPER_ENTITLEMENTS_FLAGS="--entitlements ${SRCROOT:-$(dirname "$0")/..}/Scripts/ntfs-3g.entitlements"
 if [ "$IDENTITY" = "-" ]; then
     HARDENED_RUNTIME_FLAGS=""
+    HELPER_ENTITLEMENTS_FLAGS=""
 fi
 
-for target in "$FRAMEWORKS_DIR"/* "$HELPERS_DIR"/*; do
+for target in "$FRAMEWORKS_DIR"/*; do
     [ -f "$target" ] || continue
     codesign --force --sign "$IDENTITY" --timestamp=none $HARDENED_RUNTIME_FLAGS "$target"
 done
+for target in "$HELPERS_DIR"/*; do
+    [ -f "$target" ] || continue
+    codesign --force --sign "$IDENTITY" --timestamp=none $HARDENED_RUNTIME_FLAGS $HELPER_ENTITLEMENTS_FLAGS "$target"
+done
+
+# Xcode signed the module (with its FSKit entitlement and provisioning
+# profile) before embedding it, and the rewrite above broke that signature.
+# Re-sign keeping what Xcode put there; inner Mach-Os before the bundle.
+if [ -d "$FSMODULE" ]; then
+    for target in "$FSMODULE/Contents/MacOS/"*; do
+        [ "$target" = "$FSMODULE/Contents/MacOS/AppNTFSFileSystem" ] && continue
+        codesign --force --sign "$IDENTITY" --timestamp=none $HARDENED_RUNTIME_FLAGS "$target"
+    done
+    codesign --force --sign "$IDENTITY" --timestamp=none $HARDENED_RUNTIME_FLAGS \
+        --preserve-metadata=entitlements,requirements,flags "$FSMODULE"
+fi
 
 # GPLv2 obligation, not a nicety: ntfs-3g is GPLv2 and libntfs-3g LGPLv2, so
 # distributing these binaries requires shipping their licence texts and telling

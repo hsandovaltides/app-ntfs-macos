@@ -21,7 +21,7 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       # No Homebrew dependencies: AppNTFSKit's tests fake every process call
       # and filesystem probe (see Tests/AppNTFSKitTests/Fakes.swift), so
@@ -35,7 +35,7 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install XcodeGen
         run: brew install xcodegen

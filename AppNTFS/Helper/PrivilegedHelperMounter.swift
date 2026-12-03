@@ -59,6 +59,18 @@ final class PrivilegedHelperMounter: PrivilegedMounting, FullDiskAccessProbing, 
         }
     }
 
+    /// Returns the installed version; throws the helper's error text otherwise.
+    /// Generous deadline: a ~22 MB download plus `installer` on a slow link.
+    func installMacFUSE() async throws -> String {
+        let result = try await withHelperProxy(timeout: .seconds(900)) { proxy, resumeGuard, continuation in
+            proxy.installMacFUSE { result in
+                resumeGuard.resumeOnce { continuation.resume(returning: result) }
+            }
+        }
+        guard result.exitCode == 0 else { throw MacFUSEInstallFailure(message: result.standardError) }
+        return result.standardOutput
+    }
+
     func mountReadWrite(
         ntfs3gExecutablePath: String,
         devicePath: String,
@@ -135,6 +147,11 @@ final class PrivilegedHelperMounter: PrivilegedMounting, FullDiskAccessProbing, 
             throw PrivilegedHelperMounterError.timedOut
         }
     }
+}
+
+struct MacFUSEInstallFailure: Error, CustomStringConvertible {
+    let message: String
+    var description: String { message }
 }
 
 /// Minimal escape hatch for handing a reference-thread-safe Cocoa object

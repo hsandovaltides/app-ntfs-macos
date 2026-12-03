@@ -45,6 +45,11 @@ public let expectedAppBundleIdentifier = "com.appntfs.app"
     /// `Bool` crosses XPC as a plain scalar — no `setClasses` needed, unlike
     /// `HelperOperationResult`.
     func checkFullDiskAccess(reply: @escaping @Sendable (Bool) -> Void)
+
+    /// Downloads and installs the current macFUSE release (see AppNTFSKit's
+    /// `MacFUSEInstaller`). Takes no parameters: as root, what to install is
+    /// decided from macFUSE's manifest and package signature, never the caller.
+    func installMacFUSE(reply: @escaping @Sendable (HelperOperationResult) -> Void)
 }
 
 /// @unchecked Sendable: immutable (all `let`) after init, safe to hand across
@@ -113,6 +118,12 @@ public enum AppNTFSHelperXPC {
         interface.setClasses(
             resultClasses,
             for: #selector(AppNTFSHelperProtocol.fix(ntfsfixExecutablePath:devicePath:reply:)),
+            argumentIndex: 0,
+            ofReply: true
+        )
+        interface.setClasses(
+            resultClasses,
+            for: #selector(AppNTFSHelperProtocol.installMacFUSE(reply:)),
             argumentIndex: 0,
             ofReply: true
         )

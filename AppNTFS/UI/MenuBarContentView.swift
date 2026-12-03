@@ -7,9 +7,19 @@ struct MenuBarContentView: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        DependencyWarningView(status: coordinator.dependencyStatus) {
+        DependencyWarningView(
+            status: coordinator.dependencyStatus,
+            macFUSEInstallInProgress: coordinator.macFUSEInstallInProgress,
+            onInstallMacFUSE: coordinator.installMacFUSE
+        ) {
             Task { await coordinator.recheckDependencies() }
         }
+
+        MacFUSEUpdateView(
+            volumes: coordinator.volumes,
+            inProgress: coordinator.macFUSEInstallInProgress,
+            onUpdate: coordinator.installMacFUSE
+        )
 
         FSKitSetupView(
             status: coordinator.dependencyStatus,
