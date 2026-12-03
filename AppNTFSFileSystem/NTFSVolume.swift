@@ -82,6 +82,8 @@ final class NTFSVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperati
     var maximumNameLength: Int { 255 }
     var restrictsOwnershipChanges: Bool { false }
     var truncatesLongNames: Bool { false }
+    // libntfs-3g sizes are s64, as on most file systems (_PC_FILESIZEBITS).
+    var maximumFileSizeInBits: Int { 64 }
 
     // MARK: - Common
 
@@ -199,7 +201,10 @@ final class NTFSVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperati
     private static func attributes(of item: NTFSItem, _ handle: NTFSHandle) -> (attributes: FSItem.Attributes?, error: (any Error)?) {
         var source = appntfs_attributes()
         let result = appntfs_getattr(handle.pointer, item.inode, &source)
-        guard result == 0 else { return (nil, error(result)) }
+        guard result == 0 else {
+            log.error("getattr of inode \(item.inode) failed: \(result)")
+            return (nil, error(result))
+        }
         return (attributes(source, parent: item.parent), nil)
     }
 
@@ -344,7 +349,16 @@ final class NTFSVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperati
         // In appntfs_set_times's argument order; NULL leaves a time as it is.
         let kinds: [FSItem.Attribute] = [.birthTime, .modifyTime, .changeTime, .accessTime]
         if kinds.contains(where: request.isValid) {
-            var times = [request.birthTime, request.modifyTime, request.changeTime, request.accessTime]
+            // Only valid ones are read: FSKit faults on reading any other.
+            var times = kinds.map { kind -> timespec in
+                guard request.isValid(kind) else { return timespec() }
+                switch kind {
+                case .birthTime: return request.birthTime
+                case .modifyTime: return request.modifyTime
+                case .changeTime: return request.changeTime
+                default: return request.accessTime
+                }
+            }
             result = times.withUnsafeMutableBufferPointer { buffer in
                 let base = buffer.baseAddress!
                 let pointers = kinds.indices.map { request.isValid(kinds[$0]) ? base + $0 : nil }
