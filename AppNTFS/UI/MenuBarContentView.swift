@@ -7,23 +7,9 @@ struct MenuBarContentView: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        DependencyWarningView(
-            status: coordinator.dependencyStatus,
-            macFUSEInstallInProgress: coordinator.macFUSEInstallInProgress,
-            onInstallMacFUSE: coordinator.installMacFUSE
-        ) {
-            Task { await coordinator.recheckDependencies() }
-        }
-
-        MacFUSEUpdateView(
-            volumes: coordinator.volumes,
-            inProgress: coordinator.macFUSEInstallInProgress,
-            onUpdate: coordinator.installMacFUSE
-        )
-
         FSKitSetupView(
-            status: coordinator.dependencyStatus,
-            volumes: coordinator.volumes
+            volumes: coordinator.volumes,
+            onRetry: coordinator.retryPendingVolumes
         )
 
         if coordinator.volumes.isEmpty {
@@ -59,10 +45,6 @@ struct MenuBarContentView: View {
         }
 
         Button("Ver registros…") { openWindow(id: "logs") }
-
-        Button("Recomprobar dependencias") {
-            Task { await coordinator.recheckDependencies() }
-        }
 
         Button("Buscar actualizaciones") { coordinator.checkForUpdates(userInitiated: true) }
 

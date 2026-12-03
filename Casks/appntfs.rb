@@ -17,12 +17,12 @@ cask "appntfs" do
     strategy :github_latest
   end
 
+  # FSKit modules need 15.4; Homebrew can only express the major version.
   depends_on macos: :sequoia
-  depends_on cask: "macfuse"
 
   app "AppNTFS.app"
 
-  # Build isn't notarized (free/personal-team certificate, no Developer ID —
+  # Build isn't notarized yet (no Developer ID certificate —
   # see the project's README). This clears the quarantine flag so it opens
   # without the "unidentified developer" prompt; it's still the real signed
   # binary from the release, not a bypass of code-signature verification.
@@ -34,26 +34,16 @@ cask "appntfs" do
 
   caveats do
     <<~EOS
-      NOTA: este build está firmado con un certificado "Apple Development"
-      (cuenta gratuita, sin Developer ID ni notarización). Puede no abrir en
-      algunas Macs distintas a la del autor. Ver el README del proyecto.
+      AppNTFS trae su propia extensión de sistema de archivos NTFS: no hace
+      falta macFUSE, ntfs-3g ni Homebrew. Requiere macOS 15.4 o posterior.
 
-      ntfs-3g viene incluido dentro de la app: no hace falta el tap
-      gromgit/homebrew-fuse ni `brew install ntfs-3g-mac`. Se distribuye bajo
-      GPLv2; las licencias y el enlace al código fuente están en
-      AppNTFS.app/Contents/Resources/ntfs-3g/.
+      Queda un único paso manual (una sola vez): activar la extensión en
+      Ajustes del Sistema → General → Elementos de inicio y extensiones →
+      Extensiones del sistema de archivos → AppNTFS. La app te lleva ahí
+      desde su menú si hace falta.
 
-      Quedan dos pasos manuales de aprobación en Ajustes del Sistema (una sola vez):
-        1. El backend de macFUSE. En macOS 15.4+ con macFUSE 5.2+ alcanza con
-           activar su extensión en General → Elementos de inicio y extensiones
-           → Extensiones del sistema de archivos: sin kext, sin Recovery Mode
-           y sin reinicios. Si no aparece ahí, ejecutá Scripts/register-fskit.sh
-           del repo (o el botón "Registrar extensiones de macFUSE" de la app).
-           Solo si tu macOS es anterior hace falta aprobar la kernel extension,
-           que sí exige Recovery Mode (Utilidad de Seguridad de Arranque →
-           Seguridad reducida). Ver el README del proyecto para el detalle.
-        2. El helper privilegiado de AppNTFS y su permiso de Acceso completo
-           al disco — la propia app te guía a estos dos desde su menú.
+      Incluye libntfs-3g (LGPLv2); la licencia y el enlace al código fuente
+      están en AppNTFS.app/Contents/Resources/ntfs-3g/.
     EOS
   end
 end

@@ -29,7 +29,7 @@ public enum ProcessRunnerError: Error, CustomStringConvertible, Equatable {
     }
 }
 
-/// Abstraction over process execution so MountManager/DependencyChecker can be
+/// Abstraction over process execution so MountManager can be
 /// unit tested without spawning real diskutil/mount_ntfs-3g/brew processes.
 public protocol ProcessRunning: Sendable {
     func run(executable: String, arguments: [String], timeout: Duration) async throws -> ProcessResult
@@ -37,7 +37,7 @@ public protocol ProcessRunning: Sendable {
 
 public extension ProcessRunning {
     /// Default timeout for every current call site. 120s is comfortably above
-    /// the slowest legitimate operation (a large-volume `ntfs-3g` mount) while
+    /// the slowest legitimate operation (`fsck_fskit` on a large volume) while
     /// still bounding a hang.
     func run(executable: String, arguments: [String]) async throws -> ProcessResult {
         try await run(executable: executable, arguments: arguments, timeout: .seconds(120))

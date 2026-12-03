@@ -24,4 +24,15 @@ struct DiskUtilCommand {
     func mount(bsdName: String) async throws -> ProcessResult {
         try await runner.run(executable: Self.executable, arguments: ["mount", bsdName])
     }
+
+    /// Where the volume is mounted now, or nil when it isn't (or `diskutil`
+    /// can't say). A remount can land on a different path than before.
+    func mountPoint(bsdName: String) async throws -> String? {
+        let result = try await runner.run(executable: Self.executable, arguments: ["info", "-plist", bsdName])
+        guard result.succeeded,
+              let plist = try? PropertyListSerialization.propertyList(
+                  from: Data(result.standardOutput.utf8), format: nil) as? [String: Any],
+              let path = plist["MountPoint"] as? String, !path.isEmpty else { return nil }
+        return path
+    }
 }

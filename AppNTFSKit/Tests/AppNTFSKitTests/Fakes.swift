@@ -24,19 +24,6 @@ actor FakeProcessRunner: ProcessRunning {
     }
 }
 
-final class FakeFileSystemProbe: FileSystemProbing, @unchecked Sendable {
-    private let existingPaths: Set<String>
-    private let executablePaths: Set<String>
-
-    init(existingPaths: Set<String> = [], executablePaths: Set<String> = []) {
-        self.existingPaths = existingPaths
-        self.executablePaths = executablePaths
-    }
-
-    func fileExists(atPath path: String) -> Bool { existingPaths.contains(path) }
-    func isExecutableFile(atPath path: String) -> Bool { executablePaths.contains(path) }
-}
-
 /// A mount table that can change between calls.
 ///
 /// The pipeline stats the same mount path twice for different reasons — once
@@ -61,7 +48,7 @@ final class FakeMountPointInspector: MountPointInspecting, @unchecked Sendable {
     /// mount is there by the time it verifies.
     static func mountedAfterMounting(
         _ path: String,
-        as fileSystemType: String = "macfuse"
+        as fileSystemType: String = "appntfs"
     ) -> FakeMountPointInspector {
         FakeMountPointInspector(sequencesByPath: [path: [nil, fileSystemType]])
     }
@@ -76,36 +63,4 @@ final class FakeMountPointInspector: MountPointInspecting, @unchecked Sendable {
         }
         return typesByPath[path]
     }
-}
-
-struct FakeHelperServiceStatusProbe: HelperServiceStatusProbing {
-    let state: InstallState
-
-    func status(forPlistName plistName: String) -> InstallState { state }
-}
-
-struct FakeFullDiskAccessProbe: FullDiskAccessProbing {
-    /// `nil` stands in for a probe that couldn't run at all (no helper
-    /// connection), which the real one reports as distinct from "denied".
-    let granted: Bool?
-
-    func hasFullDiskAccess() async -> Bool? { granted }
-}
-
-enum SampleSystemExtensionsOutput {
-    static let macFUSEApproved = """
-    1 extension(s)
-    --- com.apple.system_extension.driver_extension
-    enabled\tactive\tteamID\tbundleID (version)\tname\t[state]
-    *\t*\t2SGXXXXXX7\tio.macfuse.filesystems.macfuse (5.2.0/5.2.0)\tmacFUSE\t[activated enabled]
-    """
-
-    static let macFUSEPendingApproval = """
-    1 extension(s)
-    --- com.apple.system_extension.driver_extension
-    enabled\tactive\tteamID\tbundleID (version)\tname\t[state]
-    -\t-\t2SGXXXXXX7\tio.macfuse.filesystems.macfuse (5.2.0/5.2.0)\tmacFUSE\t[waiting for user]
-    """
-
-    static let empty = "0 extension(s)\n"
 }
