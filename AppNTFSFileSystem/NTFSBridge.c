@@ -171,7 +171,7 @@ static struct ntfs_device_operations device_operations = {
     .ioctl = device_ioctl,
 };
 
-appntfs_volume *appntfs_mount(const appntfs_backend *backend, int read_only, int *error) {
+static appntfs_volume *mount_with_flags(const appntfs_backend *backend, ntfs_mount_flags flags, int *error) {
     struct device_state *state = calloc(1, sizeof(*state));
     appntfs_volume *volume = calloc(1, sizeof(*volume));
     if (state == NULL || volume == NULL) {
@@ -192,10 +192,7 @@ appntfs_volume *appntfs_mount(const appntfs_backend *backend, int read_only, int
         free(volume);
         return NULL;
     }
-    // RECOVER: a volume unplugged without ejecting has a dirty $LogFile,
-    // which a read-write mount resets — ntfs-3g's default. Hibernated
-    // Windows and fast-startup caches are still refused (EPERM).
-    volume->ntfs = ntfs_device_mount(dev, read_only ? NTFS_MNT_RDONLY : NTFS_MNT_RECOVER);
+    volume->ntfs = ntfs_device_mount(dev, flags);
     if (volume->ntfs == NULL) {
         *error = errno ? errno : EIO;
         ntfs_device_free(dev);
@@ -208,6 +205,13 @@ appntfs_volume *appntfs_mount(const appntfs_backend *backend, int read_only, int
     ntfs_create_lru_caches(volume->ntfs);
     volume->device = state;
     return volume;
+}
+
+appntfs_volume *appntfs_mount(const appntfs_backend *backend, int read_only, int *error) {
+    // RECOVER: a volume unplugged without ejecting has a dirty $LogFile,
+    // which a read-write mount resets — ntfs-3g's default. Hibernated
+    // Windows and fast-startup caches are still refused (EPERM).
+    return mount_with_flags(backend, read_only ? NTFS_MNT_RDONLY : NTFS_MNT_RECOVER, error);
 }
 
 int appntfs_unmount(appntfs_volume *volume) {
@@ -950,6 +954,27 @@ int appntfs_check(const appntfs_backend *backend) {
         error = errno == EPERM ? EPERM : errno_or(EIO);
     } else {
         error = check_logfile(volume->ntfs);
+    }
+    int unmount = appntfs_unmount(volume);
+    return error ? error : unmount;
+}
+
+int appntfs_repair(const appntfs_backend *backend) {
+    int error = appntfs_check(backend);
+    if (error != EPERM) {
+        return error;  // nothing to repair, or unreadable
+    }
+    // FORENSIC: read-write, without the checks that refuse this volume.
+    error = 0;
+    appntfs_volume *volume = mount_with_flags(backend, NTFS_MNT_FORENSIC, &error);
+    if (volume == NULL) {
+        return error;
+    }
+    if (ntfs_volume_check_hiberfile(volume->ntfs, 0) < 0) {
+        error = EPERM;  // hibernated: resuming would undo any change
+    } else if (ntfs_logfile_reset(volume->ntfs)
+               || ntfs_volume_write_flags(volume->ntfs, volume->ntfs->flags & ~VOLUME_IS_DIRTY)) {
+        error = errno_or(EIO);
     }
     int unmount = appntfs_unmount(volume);
     return error ? error : unmount;

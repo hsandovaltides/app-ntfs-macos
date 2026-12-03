@@ -165,6 +165,7 @@ echo "ok  disk full"
 "$B" "$IMAGE" check > "$WORK/check-result" && fail "check passed on a hibernated volume"
 grep -q "not permitted" "$WORK/check-result" || { cat "$WORK/check-result"; fail "hibernation reported as something else"; }
 "$B" "$IMAGE" mkdir "while-hibernated" 2>/dev/null && fail "read-write mount accepted while hibernated"
+"$B" "$IMAGE" repair > /dev/null && fail "repair of a hibernated volume"
 "$B" "$IMAGE" cat "after-full.bin" | cmp -s "$WORK/new.bin" - || fail "reading a hibernated volume"
 # Resuming, Windows wipes the signature; no NTFS tool may write here meanwhile,
 # so it is wiped in the image directly (the only "hibr" followed by zeros).
@@ -178,6 +179,20 @@ PY
 [ "$("$B" "$IMAGE" check)" = clean ] || fail "check after Windows resumed"
 "$B" "$IMAGE" mkdir "after-hibernation" || fail "read-write mount after Windows resumed"
 echo "ok  check (fsck): clean, hibernated"
+
+# Fast startup: Windows left its metadata cached in a version 2.0 $LogFile.
+# The read-write mount refuses it, as before; repair (fsck -y) releases it.
+LOG_LCN=$("$PREFIX/bin/ntfsinfo" -v -i 2 "$IMAGE" 2>/dev/null | awk '/Runlist:/ {getline; print $2; exit}')
+LOG_SIZE=$("$PREFIX/bin/ntfsinfo" -v -i 2 "$IMAGE" 2>/dev/null | awk '/Data Size:/ {print $3; exit}')
+CLUSTER=$("$PREFIX/bin/ntfsinfo" -m "$IMAGE" 2>/dev/null | awk '/Cluster Size:/ {print $3; exit}')
+python3 -I "$ROOT/dev-tools/make-fast-startup-logfile.py" "$IMAGE" $((LOG_LCN * CLUSTER)) "$LOG_SIZE"
+[ "$("$B" "$IMAGE" check)" = "Operation not permitted" ] || fail "fast startup not detected"
+"$B" "$IMAGE" mkdir "while-cached" 2>/dev/null && fail "read-write mount accepted with a fast-startup cache"
+[ "$("$B" "$IMAGE" repair)" = clean ] || fail "repair of a fast-startup cache"
+[ "$("$B" "$IMAGE" check)" = clean ] || fail "check after repair"
+"$B" "$IMAGE" cat "after-full.bin" | cmp -s "$WORK/new.bin" - || fail "data after repair"
+consistent || fail "inconsistent after repair"
+echo "ok  repair (fsck -y): fast startup released"
 
 # Extended attributes are named streams, as ntfs-3g writes them on macOS.
 "$B" "$IMAGE" put "xattrs.txt" "$WORK/new.bin" || fail "xattr file"

@@ -6,6 +6,7 @@
 //   ntfs-bridge-check <image> cat <path>
 //   ntfs-bridge-check <image> stat <path>        size, mtime, hidden
 //   ntfs-bridge-check <image> check              fsck: would a read-write mount be accepted?
+//   ntfs-bridge-check <image> repair             fsck -y: release a fast-startup cache
 //   ntfs-bridge-check <image> put <path> <file>   …read-write from here
 //   ntfs-bridge-check <image> mkdir <path>
 //   ntfs-bridge-check <image> rm <path>
@@ -122,8 +123,8 @@ int main(int argc, char **argv) {
         return 1;
     }
     appntfs_backend backend = { &fd, BLOCK, (uint64_t)info.st_size / BLOCK * BLOCK, file_read, file_write };
-    if (!strcmp(command, "check")) {
-        int result = appntfs_check(&backend);
+    if (!strcmp(command, "check") || !strcmp(command, "repair")) {
+        int result = command[0] == 'c' ? appntfs_check(&backend) : appntfs_repair(&backend);
         printf("%s\n", result ? strerror(result) : "clean");
         close(fd);
         return result ? 1 : 0;

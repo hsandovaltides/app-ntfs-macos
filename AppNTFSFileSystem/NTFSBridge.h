@@ -47,6 +47,12 @@ int appntfs_xattr_list(appntfs_volume *volume, uint64_t inode, void *context, ap
 /// ntfsfix, can release it; another errno when the volume can't be read.
 int appntfs_check(const appntfs_backend *backend);
 
+/// fsck -y: when the check fails with EPERM because Windows kept the
+/// volume cached (fast startup), resets $LogFile and clears the dirty flag,
+/// as `ntfsfix -d` does — Windows' cached changes are lost. Still EPERM for a
+/// hibernated Windows, which only shutting it down releases.
+int appntfs_repair(const appntfs_backend *backend);
+
 /// `NULL` on failure with `*error` set. The backend is copied; its context
 /// must outlive the volume.
 appntfs_volume *appntfs_mount(const appntfs_backend *backend, int read_only, int *error);
