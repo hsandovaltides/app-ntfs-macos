@@ -753,6 +753,166 @@ int appntfs_rename(appntfs_volume *volume, uint64_t from_directory, const char *
     return move_name(volume, inode, from_directory, from_name, to_directory, to_name);
 }
 
+// MARK: - Extended attributes
+
+// Each one is a named $DATA stream of the same name, as ntfs-3g stores them
+// on macOS (auto_xattr), so drives written by either read the same — and
+// nothing lands in ._ files Windows would show.
+
+typedef struct {
+    ntfs_inode *ni;
+    ntfschar *uname;
+    int length;
+} xattr_target;
+
+/// Opens the inode and converts the name. 0, or an errno with nothing open.
+static int open_xattr(appntfs_volume *volume, uint64_t inode, const char *name, xattr_target *target) {
+    target->length = to_ntfs_name(name, &target->uname);
+    if (target->length < 0) {
+        return -target->length;
+    }
+    target->ni = ntfs_inode_open(volume->ntfs, inode);
+    if (target->ni == NULL) {
+        int error = errno_or(EIO);
+        free(target->uname);
+        return error;
+    }
+    return 0;
+}
+
+/// Closes what open_xattr opened; a failure writing the MFT record back
+/// replaces a success.
+static int close_xattr(xattr_target *target, int error) {
+    free(target->uname);
+    if (ntfs_inode_close(target->ni) && !error) {
+        error = errno_or(EIO);
+    }
+    return error;
+}
+
+int64_t appntfs_xattr_get(appntfs_volume *volume, uint64_t inode, const char *name, void *buffer, uint64_t size) {
+    xattr_target target;
+    int error = open_xattr(volume, inode, name, &target);
+    if (error) {
+        return -error;
+    }
+    int64_t result;
+    ntfs_attr *na = ntfs_attr_open(target.ni, AT_DATA, target.uname, (u32)target.length);
+    if (na == NULL) {
+        result = -(errno == ENOENT ? ENOATTR : errno_or(EIO));
+    } else if (buffer == NULL) {
+        result = na->data_size;
+    } else if ((uint64_t)na->data_size > size) {
+        result = -ERANGE;
+    } else {
+        result = 0;
+        while (result < na->data_size) {
+            s64 done = ntfs_attr_pread(na, result, na->data_size - result, (uint8_t *)buffer + result);
+            if (done <= 0) {
+                result = -(done < 0 ? errno_or(EIO) : EIO);
+                break;
+            }
+            result += done;
+        }
+    }
+    if (na) {
+        ntfs_attr_close(na);
+    }
+    int closed = close_xattr(&target, 0);
+    return result < 0 ? result : closed ? -closed : result;
+}
+
+int appntfs_xattr_set(appntfs_volume *volume, uint64_t inode, const char *name, const void *value,
+                      uint64_t length, int policy) {
+    xattr_target target;
+    int error = open_xattr(volume, inode, name, &target);
+    if (error) {
+        return error;
+    }
+    int exists = ntfs_attr_exist(target.ni, AT_DATA, target.uname, (u32)target.length);
+    if (exists && policy == APPNTFS_XATTR_CREATE) {
+        error = EEXIST;
+    } else if (!exists && policy == APPNTFS_XATTR_REPLACE) {
+        error = ENOATTR;
+    } else if (!exists && ntfs_attr_add(target.ni, AT_DATA, target.uname, (u8)target.length, NULL, 0)) {
+        error = errno_or(EIO);
+    }
+    if (!error) {
+        ntfs_attr *na = ntfs_attr_open(target.ni, AT_DATA, target.uname, (u32)target.length);
+        if (na == NULL) {
+            error = errno_or(EIO);
+        } else {
+            if (ntfs_attr_truncate(na, (s64)length)) {
+                error = errno_or(EIO);
+            }
+            for (uint64_t done = 0; !error && done < length;) {
+                s64 wrote = ntfs_attr_pwrite(na, (s64)done, (s64)(length - done), (const uint8_t *)value + done);
+                if (wrote <= 0) {
+                    error = wrote < 0 ? errno_or(EIO) : EIO;
+                }
+                done += wrote > 0 ? (uint64_t)wrote : 0;
+            }
+            ntfs_attr_close(na);
+        }
+    }
+    if (!error) {
+        ntfs_inode_update_times(target.ni, NTFS_UPDATE_CTIME);
+    }
+    return close_xattr(&target, error);
+}
+
+int appntfs_xattr_remove(appntfs_volume *volume, uint64_t inode, const char *name) {
+    xattr_target target;
+    int error = open_xattr(volume, inode, name, &target);
+    if (error) {
+        return error;
+    }
+    if (!ntfs_attr_exist(target.ni, AT_DATA, target.uname, (u32)target.length)) {
+        error = ENOATTR;
+    } else if (ntfs_attr_remove(target.ni, AT_DATA, target.uname, (u32)target.length)) {
+        error = errno_or(EIO);
+    } else {
+        ntfs_inode_update_times(target.ni, NTFS_UPDATE_CTIME);
+    }
+    return close_xattr(&target, error);
+}
+
+int appntfs_xattr_list(appntfs_volume *volume, uint64_t inode, void *context, appntfs_xattr_callback callback) {
+    ntfs_inode *ni = ntfs_inode_open(volume->ntfs, inode);
+    if (ni == NULL) {
+        return errno_or(EIO);
+    }
+    ntfs_attr_search_ctx *ctx = ntfs_attr_get_search_ctx(ni, NULL);
+    if (ctx == NULL) {
+        int error = errno_or(ENOMEM);
+        ntfs_inode_close(ni);
+        return error;
+    }
+    int error = 0;
+    while (!ntfs_attr_lookup(AT_DATA, NULL, 0, CASE_SENSITIVE, 0, NULL, 0, ctx)) {
+        ATTR_RECORD *record = ctx->attr;
+        if (record->name_length == 0) {
+            continue;  // the file's contents
+        }
+        char *name = NULL;
+        if (ntfs_ucstombs((ntfschar *)((u8 *)record + le16_to_cpu(record->name_offset)),
+                          record->name_length, &name, 0) < 0) {
+            error = errno_or(EILSEQ);
+            break;
+        }
+        callback(context, name);
+        free(name);
+    }
+    if (!error && errno != ENOENT) {
+        error = errno_or(EIO);
+    }
+    ntfs_attr_put_search_ctx(ctx);
+    if (ntfs_inode_close(ni) && !error) {
+        error = errno_or(EIO);
+    }
+    return error;
+}
+
 // MARK: - Checking
 
 /// EPERM when $LogFile says Windows kept metadata cached (fast startup, or a

@@ -179,6 +179,22 @@ PY
 "$B" "$IMAGE" mkdir "after-hibernation" || fail "read-write mount after Windows resumed"
 echo "ok  check (fsck): clean, hibernated"
 
+# Extended attributes are named streams, as ntfs-3g writes them on macOS.
+"$B" "$IMAGE" put "xattrs.txt" "$WORK/new.bin" || fail "xattr file"
+"$B" "$IMAGE" xattr-set "xattrs.txt" com.apple.FinderInfo uno || fail "xattr set"
+"$B" "$IMAGE" xattr-set "xattrs.txt" "etiqueta ñ" dos create || fail "xattr create"
+"$B" "$IMAGE" xattr-set "xattrs.txt" "etiqueta ñ" tres create 2>/dev/null && fail "xattr create over an existing one"
+"$B" "$IMAGE" xattr-set "xattrs.txt" ausente x replace 2>/dev/null && fail "xattr replace of a missing one"
+# Listed names come back decomposed (NFD), as file names do.
+[ "$("$B" "$IMAGE" xattr-list "xattrs.txt" | sort | tr '\n' '|')" = "com.apple.FinderInfo|$(printf 'etiqueta n\xcc\x83')|" ] || fail "xattr list"
+[ "$("$PREFIX/bin/ntfscat" -f -a 0x80 -n com.apple.FinderInfo "$IMAGE" xattrs.txt)" = uno ] || fail "xattr as an ntfs-3g named stream"
+"$B" "$IMAGE" cat "xattrs.txt" | cmp -s "$WORK/new.bin" - || fail "contents changed by xattrs"
+"$B" "$IMAGE" xattr-rm "xattrs.txt" com.apple.FinderInfo || fail "xattr remove"
+"$B" "$IMAGE" xattr-get "xattrs.txt" com.apple.FinderInfo 2>/dev/null && fail "removed xattr still there"
+[ "$("$B" "$IMAGE" xattr-get "xattrs.txt" "etiqueta ñ")" = dos ] || fail "xattr get"
+consistent || fail "inconsistent after xattrs"
+echo "ok  extended attributes (named streams)"
+
 # ---- Random operations against a mirror -----------------------------------
 # FUZZ_OPERATIONS=20000 dev-tools/check-ntfs-bridge.sh for a longer run.
 clang -Wall -Werror -o "$WORK/fuzz" -I"$PREFIX/include" -L"$PREFIX/lib" -lntfs-3g \

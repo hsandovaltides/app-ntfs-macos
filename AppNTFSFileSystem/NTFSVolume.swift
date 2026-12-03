@@ -19,7 +19,7 @@ final class NTFSItem: FSItem {
 
 /// NTFS volume over libntfs-3g, read-write unless mounted read-only.
 final class NTFSVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperations,
-                        FSVolume.ReadWriteOperations, @unchecked Sendable {
+                        FSVolume.ReadWriteOperations, FSVolume.XattrOperations, @unchecked Sendable {
     private let device: BlockDevice
     private var handle: NTFSHandle?
     /// One FSItem per live inode, so FSKit sees the same object for the same
@@ -84,6 +84,8 @@ final class NTFSVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperati
     var truncatesLongNames: Bool { false }
     // libntfs-3g sizes are s64, as on most file systems (_PC_FILESIZEBITS).
     var maximumFileSizeInBits: Int { 64 }
+    // Named streams can be larger; 4 GB is plenty for an extended attribute.
+    var maximumXattrSizeInBits: Int { 32 }
 
     // MARK: - Common
 
@@ -475,5 +477,68 @@ final class NTFSVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperati
 
     func readSymbolicLink(_ item: FSItem, replyHandler: @escaping (FSFileName?, (any Error)?) -> Void) {
         replyHandler(nil, Self.error(EINVAL))
+    }
+}
+
+// MARK: - Extended attributes
+
+/// Stored as NTFS named streams, as ntfs-3g does on macOS: otherwise macOS
+/// falls back to ._ files, which Windows shows.
+extension NTFSVolume {
+    private final class NameList {
+        var names: [FSFileName] = []
+    }
+
+    func getXattr(named name: FSFileName, of item: FSItem,
+                  replyHandler: @escaping (Data?, (any Error)?) -> Void) {
+        guard let item = item as? NTFSItem, let name = name.string else {
+            return replyHandler(nil, Self.error(EINVAL))
+        }
+        perform({ replyHandler(nil, $0) }) { handle in
+            // The queue is serial, so the value can't change between the calls.
+            let length = appntfs_xattr_get(handle.pointer, item.inode, name, nil, 0)
+            guard length >= 0 else { return replyHandler(nil, Self.error(Int32(-length))) }
+            var value = Data(count: Int(length))
+            let read = value.withUnsafeMutableBytes {
+                appntfs_xattr_get(handle.pointer, item.inode, name, $0.baseAddress, UInt64(length))
+            }
+            replyHandler(read < 0 ? nil : value, read < 0 ? Self.error(Int32(-read)) : nil)
+        }
+    }
+
+    func setXattr(named name: FSFileName, to value: Data?, on item: FSItem,
+                  policy: FSVolume.SetXattrPolicy, replyHandler: @escaping ((any Error)?) -> Void) {
+        guard let item = item as? NTFSItem, let name = name.string else {
+            return replyHandler(Self.error(EINVAL))
+        }
+        let mode: Int32
+        switch policy {
+        case .mustCreate: mode = Int32(APPNTFS_XATTR_CREATE)
+        case .mustReplace: mode = Int32(APPNTFS_XATTR_REPLACE)
+        case .delete: mode = -1
+        default: mode = Int32(APPNTFS_XATTR_ALWAYS)
+        }
+        guard mode < 0 || value != nil else { return replyHandler(Self.error(EINVAL)) }
+        performWrite(replyHandler) { handle in
+            let result = mode < 0
+                ? appntfs_xattr_remove(handle.pointer, item.inode, name)
+                : value!.withUnsafeBytes {
+                    appntfs_xattr_set(handle.pointer, item.inode, name, $0.baseAddress, UInt64($0.count), mode)
+                }
+            replyHandler(result == 0 ? nil : Self.error(result))
+        }
+    }
+
+    func listXattrs(of item: FSItem, replyHandler: @escaping ([FSFileName]?, (any Error)?) -> Void) {
+        guard let item = item as? NTFSItem else { return replyHandler(nil, Self.error(EINVAL)) }
+        perform({ replyHandler(nil, $0) }) { handle in
+            let list = NameList()
+            let result = appntfs_xattr_list(handle.pointer, item.inode, Unmanaged.passUnretained(list).toOpaque()) {
+                context, name in
+                let list = Unmanaged<NameList>.fromOpaque(context!).takeUnretainedValue()
+                list.names.append(FSFileName(string: String(cString: name!)))
+            }
+            replyHandler(result == 0 ? list.names : nil, result == 0 ? nil : Self.error(result))
+        }
     }
 }
