@@ -197,16 +197,27 @@ IDENTITY="${EXPANDED_CODE_SIGN_IDENTITY:--}"
 #     Reason: … not valid for use in process: mapping process and mapped
 #     file (non-platform) have different Team IDs
 #
-# With a real identity both sides are signed by the same team and it passes —
-# and it is required for notarization, so it stays on wherever it can work.
+# With a real identity our own libraries pass — and the hardened runtime is
+# required for notarization, so it stays on wherever it can work.
+#
+# libfuse is the exception: it is signed by macFUSE's Team ID, never ours, so
+# library validation rejects it and ntfs-3g dies in dyld before main. The
+# executables opt out of library validation via ntfs-3g.entitlements (the
+# release workflow's re-sign passes the same file).
 HARDENED_RUNTIME_FLAGS="--options runtime"
+HELPER_ENTITLEMENTS_FLAGS="--entitlements ${SRCROOT:-$(dirname "$0")/..}/Scripts/ntfs-3g.entitlements"
 if [ "$IDENTITY" = "-" ]; then
     HARDENED_RUNTIME_FLAGS=""
+    HELPER_ENTITLEMENTS_FLAGS=""
 fi
 
-for target in "$FRAMEWORKS_DIR"/* "$HELPERS_DIR"/*; do
+for target in "$FRAMEWORKS_DIR"/*; do
     [ -f "$target" ] || continue
     codesign --force --sign "$IDENTITY" --timestamp=none $HARDENED_RUNTIME_FLAGS "$target"
+done
+for target in "$HELPERS_DIR"/*; do
+    [ -f "$target" ] || continue
+    codesign --force --sign "$IDENTITY" --timestamp=none $HARDENED_RUNTIME_FLAGS $HELPER_ENTITLEMENTS_FLAGS "$target"
 done
 
 # GPLv2 obligation, not a nicety: ntfs-3g is GPLv2 and libntfs-3g LGPLv2, so

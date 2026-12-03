@@ -4,6 +4,8 @@ import SwiftUI
 
 struct DependencyWarningView: View {
     let status: DependencyStatus?
+    let macFUSEInstallInProgress: Bool
+    let onInstallMacFUSE: () -> Void
     let onRecheck: () -> Void
 
     var body: some View {
@@ -30,14 +32,24 @@ struct DependencyWarningView: View {
                         instructionRow(install.title, command: install.command)
                     }
 
-                    if install.includesMacFUSE {
-                        // macFUSE also ships a plain installer package, which
-                        // is the only route left if the user doesn't want
-                        // Homebrew on their machine.
-                        Button("Descargar macFUSE sin Homebrew") {
-                            NSWorkspace.shared.open(URL(string: "https://macfuse.io")!)
+                }
+
+                // Installed by the helper as root, so it needs the helper first;
+                // until then the helper's own approval row below is the step.
+                if status.macFUSEState == .notInstalled {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Falta macFUSE").font(.callout)
+                        if status.helperState == .installedAndApproved {
+                            MacFUSEInstallButton(
+                                title: "Instalar macFUSE",
+                                inProgress: macFUSEInstallInProgress,
+                                action: onInstallMacFUSE
+                            )
+                        } else {
+                            Text("Se instala desde acá una vez aprobado el helper.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.link)
                     }
                 }
 
@@ -88,12 +100,11 @@ struct DependencyWarningView: View {
         }
     }
 
-    /// The one install command that covers everything currently missing, so
-    /// the user runs a single line instead of one per row.
+    /// Only for ntfs-3g, and only on a build without the embedded binaries
+    /// (a local build without the Homebrew keg). macFUSE has its own button.
     private struct InstallStep {
         let title: String
         let command: String
-        let includesMacFUSE: Bool
 
         /// Homebrew 6.0 stopped loading formulae from third-party taps unless
         /// they are trusted, so tapping alone now ends in "Refusing to load
@@ -105,23 +116,9 @@ struct DependencyWarningView: View {
             "brew tap gromgit/homebrew-fuse && brew trust --formula gromgit/fuse/ntfs-3g-mac"
 
         init?(status: DependencyStatus) {
-            let needsMacFUSE = status.macFUSEState == .notInstalled
-            let needsNtfs3g = !status.ntfs3gInstalled
-
-            switch (needsMacFUSE, needsNtfs3g) {
-            case (false, false):
-                return nil
-            case (true, false):
-                title = "Instalar macFUSE"
-                command = "brew install --cask macfuse"
-            case (false, true):
-                title = "Instalar ntfs-3g"
-                command = "\(Self.tapAndTrust) && brew install ntfs-3g-mac"
-            case (true, true):
-                title = "Instalar macFUSE + ntfs-3g"
-                command = "brew install --cask macfuse && \(Self.tapAndTrust) && brew install ntfs-3g-mac"
-            }
-            includesMacFUSE = needsMacFUSE
+            guard !status.ntfs3gInstalled else { return nil }
+            title = "Instalar ntfs-3g"
+            command = "\(Self.tapAndTrust) && brew install ntfs-3g-mac"
         }
     }
 

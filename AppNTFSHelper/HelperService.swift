@@ -154,6 +154,17 @@ final class HelperService: NSObject, AppNTFSHelperProtocol, @unchecked Sendable 
         reply(errno != EPERM)
     }
 
+    func installMacFUSE(reply: @escaping @Sendable (HelperOperationResult) -> Void) {
+        Task {
+            do {
+                let version = try await MacFUSEInstaller(runner: runner).installLatest()
+                reply(HelperOperationResult(exitCode: 0, standardOutput: version, standardError: ""))
+            } catch {
+                reply(HelperOperationResult(exitCode: -1, standardOutput: "", standardError: "\(error)"))
+            }
+        }
+    }
+
     /// Returns whether this call is the one that created the directory — a
     /// pre-existing directory is left alone on failure either way.
     ///

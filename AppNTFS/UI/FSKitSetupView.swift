@@ -33,24 +33,10 @@ struct FSKitSetupView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
+                // No "register the extension" step: `AppCoordinator` re-adds it
+                // to PluginKit on every dependency check, so it is listed there.
                 Button("Abrir Extensiones del sistema de archivos") {
                     SystemSettingsLink.fileSystemExtensions.open()
-                }
-
-                // Second, and phrased as a fallback, because it is only needed
-                // when macFUSE left its extensions unregistered — in which case
-                // the button above lands on a list that doesn't mention macFUSE
-                // at all, and the user has nothing to switch on.
-                Text("Si macFUSE no aparece en esa lista, registrá sus extensiones y volvé a mirar:")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Button("Registrar extensiones de macFUSE") {
-                    TerminalCommand.run(
-                        FuseBackendAvailability.registrationCommand,
-                        title: "Registrar las extensiones FSKit de macFUSE"
-                    )
                 }
             }
             .padding(8)
@@ -70,6 +56,9 @@ struct FSKitSetupView: View {
         guard status?.fskitBackendAvailable == true else { return false }
         return volumes.contains { volume in
             switch volume.mountState {
+            // A too-old macFUSE has its own banner; the toggle isn't the fix.
+            case .error(let error) where error.isMacFUSETooOld:
+                return false
             case .error(.mountFailed), .error(.mountFailedAndFallbackFailed):
                 return true
             default:

@@ -130,8 +130,10 @@ jobs:
           # already signed them during the build, but that build ran with
           # CODE_SIGNING_ALLOWED=NO, so it fell back to an ad-hoc signature
           # with no Team ID and no hardened runtime. Re-sign them here with the
-          # real identity — dylibs before the executables that load them, so
-          # library validation sees matching Team IDs on both sides.
+          # real identity — dylibs before the executables that load them.
+          # The executables also need Scripts/ntfs-3g.entitlements: they load
+          # macFUSE's libfuse, signed by macFUSE's Team ID, which library
+          # validation would otherwise reject in dyld before main.
           for library in "${APP}/Contents/Frameworks/"*.dylib; do
             [ -f "${library}" ] || continue
             codesign --force --options runtime --timestamp \
@@ -140,6 +142,7 @@ jobs:
           for binary in "${APP}/Contents/Helpers/"*; do
             [ -f "${binary}" ] || continue
             codesign --force --options runtime --timestamp \
+              --entitlements Scripts/ntfs-3g.entitlements \
               --sign "${SIGNING_IDENTITY}" "${binary}"
           done
           # Then the helper tool, before the app bundle that embeds it (see

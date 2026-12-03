@@ -284,6 +284,9 @@ final class AppCoordinator {
     func recheckDependencies() async {
         let wasReady = dependencyStatus?.isReady ?? false
         dependencyStatus = await dependencyChecker.checkAll()
+        if dependencyStatus?.fskitBackendAvailable == true {
+            await registerFSKitExtensions()
+        }
 
         // When dependencies just went from missing to ready, drive the
         // volumes that failed for exactly that reason — otherwise the user
@@ -294,6 +297,54 @@ final class AppCoordinator {
             await startOperation(on: volume, replacingAnyCurrent: false) { manager in
                 await manager.attemptRemount(volume)
             }.value
+        }
+    }
+
+    // MARK: - macFUSE
+
+    /// Drives the "Instalar/Actualizar macFUSE" button's spinner, and stops a
+    /// second click from starting a second `installer` run.
+    private(set) var macFUSEInstallInProgress = false
+
+    /// One click replaces `brew install --cask macfuse` and the manual upgrade
+    /// when macFUSE predates the running macOS: the helper downloads, verifies
+    /// and installs the official package as root.
+    func installMacFUSE() {
+        guard !macFUSEInstallInProgress else { return }
+        macFUSEInstallInProgress = true
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let version = try await PrivilegedHelperMounter().installMacFUSE()
+                logger.info("Installed macFUSE \(version)")
+                notify(title: "macFUSE \(version)", body: "Instalado. Reintentando los discos pendientes…")
+            } catch {
+                logger.error("macFUSE install failed: \(error)")
+                notify(title: "macFUSE", body: "\(error)")
+            }
+            macFUSEInstallInProgress = false
+            await recheckDependencies()
+            for volume in volumes where !isIgnored(volume) {
+                guard case .error(let error) = volume.mountState, error.isMacFUSETooOld else { continue }
+                retryMount(volume)
+            }
+        }
+    }
+
+    /// macFUSE often leaves its FSKit extension out of PluginKit, so it never
+    /// shows up in System Settings to be switched on. Re-adding is a no-op when
+    /// already registered and needs no root — but it must run as the user,
+    /// whose PluginKit database it is, hence here and not in the helper.
+    private func registerFSKitExtensions() async {
+        do {
+            let result = try await ProcessRunner().run(
+                executable: "/bin/sh", arguments: ["-c", FuseBackendAvailability.registrationCommand]
+            )
+            if !result.succeeded {
+                logger.warning("Registering macFUSE's FSKit extensions failed: \(result.standardError)")
+            }
+        } catch {
+            logger.warning("Registering macFUSE's FSKit extensions failed: \(error)")
         }
     }
 
