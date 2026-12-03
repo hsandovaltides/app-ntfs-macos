@@ -111,9 +111,12 @@ targets:
         codeSign: true
         copy:
           destination: executables
-      - target: AppNTFSFileSystem
-        embed: true
-        codeSign: true
+      # Not embedded yet: AppNTFSFileSystem needs the FSKit entitlement, which
+      # personal teams can't sign, so embedding it breaks every signed build.
+      # Put back once DEVELOPMENT_TEAM is the paid team:
+      #   - target: AppNTFSFileSystem
+      #     embed: true
+      #     codeSign: true
     # Runs after the bundle is assembled and before Xcode signs the app, so
     # the embedded binaries are sealed into the app's CodeResources. Xcode
     # only signs targets it knows about, so the script signs them itself.
