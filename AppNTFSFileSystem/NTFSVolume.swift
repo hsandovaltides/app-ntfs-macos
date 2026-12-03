@@ -100,7 +100,11 @@ final class NTFSVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperati
         var clusterSize: UInt64 = 0, total: UInt64 = 0, free: UInt64 = 0
         handle.queue.sync { appntfs_space(handle.pointer, &clusterSize, &total, &free) }
         result.blockSize = Int(clusterSize)
-        result.ioSize = Int(clusterSize)
+        // The kernel sizes its read/write requests from this. Each request is
+        // a full libntfs-3g call, so cluster-sized ones (4 KB) cap writes near
+        // 460 MB/s in the bridge alone; 1 MB ones don't register
+        // (dev-tools: ntfs-bridge-check bench).
+        result.ioSize = 1 << 20
         result.totalBlocks = total
         result.freeBlocks = free
         result.availableBlocks = free

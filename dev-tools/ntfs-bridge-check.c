@@ -13,6 +13,7 @@
 //   ntfs-bridge-check <image> truncate <path> <size>
 //   ntfs-bridge-check <image> touch <path> <epoch-seconds>
 //   ntfs-bridge-check <image> hide <path>
+//   ntfs-bridge-check <image> bench <megabytes> <chunk-bytes>   write then read a new file, timed
 //
 // Paths are relative to the root, components separated by "/".
 #include <errno.h>
@@ -21,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../AppNTFSFileSystem/NTFSBridge.h"
@@ -177,6 +179,27 @@ int main(int argc, char **argv) {
         struct timespec time = { (time_t)strtoll(b, NULL, 10), 0 };
         status = resolve(volume, a, &inode);
         if (!status) status = appntfs_set_times(volume, inode, NULL, &time, NULL, NULL);
+    } else if (!strcmp(command, "bench") && b) {
+        const uint64_t total = strtoull(a, NULL, 10) << 20, chunk = strtoull(b, NULL, 10);
+        uint8_t *buffer = malloc(chunk);
+        arc4random_buf(buffer, chunk);
+        status = appntfs_create(volume, APPNTFS_ROOT_INODE, "bench.bin", 0, &inode);
+        struct timespec start, end;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        for (uint64_t offset = 0; !status && offset < total; offset += chunk) {
+            if (appntfs_write(volume, inode, offset, chunk, buffer) != (int64_t)chunk) status = EIO;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        double seconds = (end.tv_sec - start.tv_sec) + (end.tv_nsec - start.tv_nsec) / 1e9;
+        if (!status) printf("write\t%llu\t%.1f MB/s\n", (unsigned long long)chunk, (total >> 20) / seconds);
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        for (uint64_t offset = 0; !status && offset < total; offset += chunk) {
+            if (appntfs_read(volume, inode, offset, chunk, buffer) != (int64_t)chunk) status = EIO;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        seconds = (end.tv_sec - start.tv_sec) + (end.tv_nsec - start.tv_nsec) / 1e9;
+        if (!status) printf("read\t%llu\t%.1f MB/s\n", (unsigned long long)chunk, (total >> 20) / seconds);
+        free(buffer);
     } else if (!strcmp(command, "hide") && a) {
         status = resolve(volume, a, &inode);
         if (!status) status = appntfs_set_hidden(volume, inode, 1);
