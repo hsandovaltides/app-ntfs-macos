@@ -18,7 +18,9 @@ public actor MountManager {
     /// produce (`macfuse`, `osxfuse`, `fuse-t`, and whatever the FSKit module
     /// reports) is caught by the substring rule below, so enumerating them was
     /// pure duplication of the check that follows.
-    private static let nonFuseNamedFileSystemTypes: Set<String> = ["ntfs-3g"]
+    /// `appntfs` is AppNTFS's own FSKit module, which macOS mounts read-write
+    /// by itself — finding it means there is nothing to do.
+    private static let nonFuseNamedFileSystemTypes: Set<String> = ["ntfs-3g", "appntfs"]
 
     /// Whether a `statfs` type name is one of ours.
     ///

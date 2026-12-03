@@ -425,6 +425,7 @@ struct MountManagerTests {
         // exact statfs name hasn't been observed here, hence the loose match.
         #expect(MountManager.isFuseFileSystemType("macFUSE (FSKit)"))
         #expect(!MountManager.isFuseFileSystemType("ntfs"))
+        #expect(MountManager.isFuseFileSystemType("appntfs"))
         #expect(!MountManager.isFuseFileSystemType("apfs"))
         #expect(!MountManager.isFuseFileSystemType("exfat"))
     }

@@ -77,7 +77,8 @@ public final class DiskWatcher: @unchecked Sendable {
         guard let description = DADiskCopyDescription(disk) as? [String: Any] else { return nil }
 
         guard let volumeKind = description[kDADiskDescriptionVolumeKindKey as String] as? String,
-              volumeKind.lowercased() == "ntfs" else { return nil }
+              // `appntfs`: mounted by AppNTFS's own FSKit module.
+              ["ntfs", "appntfs"].contains(volumeKind.lowercased()) else { return nil }
 
         guard let isWholeMedia = description[kDADiskDescriptionMediaWholeKey as String] as? Bool,
               isWholeMedia == false else { return nil }
