@@ -5,6 +5,7 @@
 //   ntfs-bridge-check <image> list [dir]        read-only from here…
 //   ntfs-bridge-check <image> cat <path>
 //   ntfs-bridge-check <image> stat <path>        size, mtime, hidden
+//   ntfs-bridge-check <image> check              fsck: would a read-write mount be accepted?
 //   ntfs-bridge-check <image> put <path> <file>   …read-write from here
 //   ntfs-bridge-check <image> mkdir <path>
 //   ntfs-bridge-check <image> rm <path>
@@ -112,6 +113,12 @@ int main(int argc, char **argv) {
         return 1;
     }
     appntfs_backend backend = { &fd, BLOCK, (uint64_t)info.st_size / BLOCK * BLOCK, file_read, file_write };
+    if (!strcmp(command, "check")) {
+        int result = appntfs_check(&backend);
+        printf("%s\n", result ? strerror(result) : "clean");
+        close(fd);
+        return result ? 1 : 0;
+    }
     int error = 0;
     appntfs_volume *volume = appntfs_mount(&backend, read_only, &error);
     if (volume == NULL) {

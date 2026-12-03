@@ -14,6 +14,7 @@
 #include <ntfs-3g/dir.h>
 #include <ntfs-3g/inode.h>
 #include <ntfs-3g/layout.h>
+#include <ntfs-3g/logfile.h>
 #include <ntfs-3g/ntfstime.h>
 #include <ntfs-3g/unistr.h>
 #include <ntfs-3g/volume.h>
@@ -191,7 +192,10 @@ appntfs_volume *appntfs_mount(const appntfs_backend *backend, int read_only, int
         free(volume);
         return NULL;
     }
-    volume->ntfs = ntfs_device_mount(dev, read_only ? NTFS_MNT_RDONLY : 0);
+    // RECOVER: a volume unplugged without ejecting has a dirty $LogFile,
+    // which a read-write mount resets — ntfs-3g's default. Hibernated
+    // Windows and fast-startup caches are still refused (EPERM).
+    volume->ntfs = ntfs_device_mount(dev, read_only ? NTFS_MNT_RDONLY : NTFS_MNT_RECOVER);
     if (volume->ntfs == NULL) {
         *error = errno ? errno : EIO;
         ntfs_device_free(dev);
@@ -747,4 +751,46 @@ int appntfs_rename(appntfs_volume *volume, uint64_t from_directory, const char *
         }
     }
     return move_name(volume, inode, from_directory, from_name, to_directory, to_name);
+}
+
+// MARK: - Checking
+
+/// EPERM when $LogFile says Windows kept metadata cached (fast startup, or a
+/// hibernated system), 0 otherwise — including a merely dirty log, which a
+/// read-write mount resets. The rules of ntfs_device_mount's own check, read
+/// without writing.
+static int check_logfile(ntfs_volume *vol) {
+    ntfs_inode *ni = ntfs_inode_open(vol, FILE_LogFile);
+    if (ni == NULL) {
+        return errno_or(EIO);
+    }
+    ntfs_attr *na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+    if (na == NULL) {
+        int error = errno_or(EIO);
+        ntfs_inode_close(ni);
+        return error;
+    }
+    RESTART_PAGE_HEADER *restart = NULL;
+    ntfs_check_logfile(na, &restart);
+    int error = restart && restart->major_ver == const_cpu_to_le16(2) && restart->minor_ver == const_cpu_to_le16(0)
+        ? EPERM : 0;
+    free(restart);
+    ntfs_attr_close(na);
+    ntfs_inode_close(ni);
+    return error;
+}
+
+int appntfs_check(const appntfs_backend *backend) {
+    int error = 0;
+    appntfs_volume *volume = appntfs_mount(backend, 1, &error);
+    if (volume == NULL) {
+        return error;
+    }
+    if (ntfs_volume_check_hiberfile(volume->ntfs, 0) < 0) {
+        error = errno == EPERM ? EPERM : errno_or(EIO);
+    } else {
+        error = check_logfile(volume->ntfs);
+    }
+    int unmount = appntfs_unmount(volume);
+    return error ? error : unmount;
 }

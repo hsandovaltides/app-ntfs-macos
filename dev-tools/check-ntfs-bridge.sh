@@ -157,6 +157,28 @@ ntfscat_ "/after-full.bin" | cmp -s "$WORK/new.bin" - || fail "write after freei
 consistent "write after disk full"
 echo "ok  disk full"
 
+# The FSKit module's fsck: clean here; refused once Windows is hibernated,
+# which read-write mounts must refuse too while reading still works.
+[ "$("$B" "$IMAGE" check)" = clean ] || fail "check on a clean volume"
+{ printf 'hibr'; head -c 8188 /dev/zero; } > "$WORK/hiberfil.sys"
+"$PREFIX/sbin/ntfscp" -q -f "$IMAGE" "$WORK/hiberfil.sys" /hiberfil.sys
+"$B" "$IMAGE" check > "$WORK/check-result" && fail "check passed on a hibernated volume"
+grep -q "not permitted" "$WORK/check-result" || { cat "$WORK/check-result"; fail "hibernation reported as something else"; }
+"$B" "$IMAGE" mkdir "while-hibernated" 2>/dev/null && fail "read-write mount accepted while hibernated"
+"$B" "$IMAGE" cat "after-full.bin" | cmp -s "$WORK/new.bin" - || fail "reading a hibernated volume"
+# Resuming, Windows wipes the signature; no NTFS tool may write here meanwhile,
+# so it is wiped in the image directly (the only "hibr" followed by zeros).
+python3 - "$IMAGE" <<'PY'
+import mmap, sys
+with open(sys.argv[1], "r+b") as f, mmap.mmap(f.fileno(), 0) as image:
+    at = image.find(b"hibr" + bytes(64))
+    assert at >= 0 and image.find(b"hibr" + bytes(64), at + 1) < 0
+    image[at:at + 4] = bytes(4)
+PY
+[ "$("$B" "$IMAGE" check)" = clean ] || fail "check after Windows resumed"
+"$B" "$IMAGE" mkdir "after-hibernation" || fail "read-write mount after Windows resumed"
+echo "ok  check (fsck): clean, hibernated"
+
 # ---- Random operations against a mirror -----------------------------------
 # FUZZ_OPERATIONS=20000 dev-tools/check-ntfs-bridge.sh for a longer run.
 clang -Wall -Werror -o "$WORK/fuzz" -I"$PREFIX/include" -L"$PREFIX/lib" -lntfs-3g \

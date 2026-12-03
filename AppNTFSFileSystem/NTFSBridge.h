@@ -27,6 +27,12 @@ typedef struct appntfs_volume appntfs_volume;
 /// The root directory's MFT record number.
 #define APPNTFS_ROOT_INODE 5
 
+/// Whether a read-write mount would be accepted, read without writing (the
+/// FSKit module's fsck). 0 when it would; EPERM when Windows is hibernated or
+/// kept the volume's metadata cached (fast startup) — only Windows, or
+/// ntfsfix, can release it; another errno when the volume can't be read.
+int appntfs_check(const appntfs_backend *backend);
+
 /// `NULL` on failure with `*error` set. The backend is copied; its context
 /// must outlive the volume.
 appntfs_volume *appntfs_mount(const appntfs_backend *backend, int read_only, int *error);
