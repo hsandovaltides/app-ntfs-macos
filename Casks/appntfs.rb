@@ -9,7 +9,7 @@ cask "appntfs" do
 
   url "https://github.com/hsandovaltides/app-ntfs-macos/releases/download/v#{version}/AppNTFS.zip"
   name "AppNTFS"
-  desc "Menu bar app that auto-remounts NTFS drives read-write on macOS"
+  desc "Read-write NTFS file system extension with a menu bar app"
   homepage "https://github.com/hsandovaltides/app-ntfs-macos"
 
   livecheck do
@@ -26,10 +26,10 @@ cask "appntfs" do
   # see the project's README). This clears the quarantine flag so it opens
   # without the "unidentified developer" prompt; it's still the real signed
   # binary from the release, not a bypass of code-signature verification.
+  # Homebrew 7's steps DSL: no Ruby interpolation here (`appdir` is not a
+  # method in this block); paths use `{{token}}` templates.
   postflight_steps do
-    system_command "/usr/bin/xattr",
-                    args: ["-dr", "com.apple.quarantine", "#{appdir}/AppNTFS.app"],
-                    sudo: false
+    run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/AppNTFS.app"]
   end
 
   caveats do
