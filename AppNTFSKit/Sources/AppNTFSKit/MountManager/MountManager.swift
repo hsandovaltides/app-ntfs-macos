@@ -3,12 +3,12 @@ import Foundation
 /// Gets NTFS volumes mounted read-write by AppNTFS's FSKit module.
 ///
 /// With the module switched on, macOS mounts NTFS partitions with it by
-/// itself: its probe order beats Apple's read-only NTFS. The volumes this
-/// handles are the rest — mounted by Apple's driver because the module was
-/// off, the volume predates it, Windows holds the volume, or there's no
-/// partition table for the module to claim. For those: unmount, check with
-/// the module (`fsck_fskit`), and mount again so DiskArbitration probes anew.
-/// None of it needs root.
+/// itself: its probe order beats Apple's read-only NTFS, and DiskArbitration
+/// runs the module's check as root first. What lands on Apple's driver
+/// instead is a volume Windows holds (the check refused it) or one mounted
+/// before the module was on. For those this remounts with `diskutil`, so
+/// DiskArbitration decides again, and tells the user which case it was.
+/// Only the repair needs root, and asks for it.
 ///
 /// An actor because DiskWatcher can emit several events for the same device
 /// in quick succession, and each attempt must run alone per volume.
@@ -47,15 +47,18 @@ public actor MountManager {
     }
 
     /// Returns the outcome of an attempt, or nil when the event didn't
-    /// trigger one (a disappearance, or a description-changed event for a
-    /// device we've already run an attempt for — see `handledByUs`).
+    /// trigger one: a disappearance, a volume DiskArbitration hasn't mounted
+    /// yet (the description-changed event for its mount comes next), or a
+    /// description-changed event for a device we've already run an attempt
+    /// for — see `handledByUs`.
     @discardableResult
     public func handle(_ event: DiskEvent) async -> Result<NTFSVolume, MountError>? {
         switch event {
-        case .appeared(let volume):
-            return await attemptRemount(volume)
-        case .descriptionChanged(let volume):
-            guard !handledByUs.contains(volume.bsdName) else { return nil }
+        case .appeared(let volume), .descriptionChanged(let volume):
+            if case .descriptionChanged = event, handledByUs.contains(volume.bsdName) { return nil }
+            // Mid-mount: DiskArbitration is still checking it. Acting now
+            // would race its mount.
+            guard mountPointInspector.fileSystemType(atPath: volume.mountPath) != nil else { return nil }
             return await attemptRemount(volume)
         case .disappeared(let bsdName):
             handledByUs.remove(bsdName)
@@ -83,10 +86,10 @@ public actor MountManager {
         return await attemptRemount(volume, repair: false)
     }
 
-    /// "Reparar y reintentar": the module's repair (`fsck -y`) releases a
-    /// Windows fast-startup cache — Windows' cached changes are lost, as with
-    /// `ntfsfix` before — then mounts read-write. Never run automatically:
-    /// it is the user's call to drop what Windows cached.
+    /// "Reparar y reintentar": the module's repair (`fsck -y`, as root behind
+    /// the password prompt) releases a Windows fast-startup cache — Windows'
+    /// cached changes are lost — then mounts read-write. Never run
+    /// automatically: it is the user's call to drop what Windows cached.
     @discardableResult
     public func fixAndRemount(_ volume: NTFSVolume) async -> Result<NTFSVolume, MountError> {
         await attemptRemount(volume, repair: true)
@@ -114,7 +117,12 @@ public actor MountManager {
             return .success(mounted)
         }
 
-        // fsck_fskit needs the device to itself.
+        // Off: nothing to gain from touching the volume.
+        if !repair, !(await check.moduleEnabled()) {
+            logger.warning("The AppNTFS file system extension is off or missing — leaving \(volume.bsdName) as is")
+            return .failure(.moduleNotEnabled)
+        }
+
         if mountedType != nil {
             do {
                 let result = try await diskUtil.unmount(mountPath: volume.mountPath)
@@ -128,26 +136,31 @@ public actor MountManager {
             }
         }
 
-        let outcome: FSKitCheckCommand.Outcome
-        do {
-            outcome = try await check.run(devicePath: volume.blockDevicePath, repair: repair)
-        } catch {
-            outcome = .failed("\(error)")
-        }
-        switch outcome {
-        case .clean:
-            break
-        case .windowsHoldsVolume:
-            logger.warning("Windows holds \(volume.bsdName)\(repair ? " (hibernated, not repairable)" : "") — leaving read-only")
-            await restoreReadOnly(volume)
-            return .failure(repair ? .windowsHibernated : .volumeDirty)
-        case .moduleUnavailable:
-            logger.warning("The AppNTFS file system extension is off or missing — leaving \(volume.bsdName) read-only")
-            await restoreReadOnly(volume)
-            return .failure(.moduleNotEnabled)
-        case .failed(let reason):
-            logger.error("fsck_fskit failed for \(volume.bsdName): \(reason) — leaving read-only")
-            return await failure(.mountFailed(reason), restoring: volume)
+        if repair {
+            let outcome: FSKitCheckCommand.Outcome
+            do {
+                outcome = try await check.repairAsAdministrator(bsdName: volume.bsdName)
+            } catch {
+                outcome = .failed("\(error)")
+            }
+            switch outcome {
+            case .clean:
+                logger.info("Repaired \(volume.bsdName)")
+            case .windowsHoldsVolume:
+                logger.warning("Windows is hibernated on \(volume.bsdName) — not repairable, leaving read-only")
+                await restoreReadOnly(volume)
+                return .failure(.windowsHibernated)
+            case .moduleUnavailable:
+                await restoreReadOnly(volume)
+                return .failure(.moduleNotEnabled)
+            case .cancelled:
+                logger.info("Repair of \(volume.bsdName) cancelled at the password prompt")
+                await restoreReadOnly(volume)
+                return .failure(.mountFailed("Reparación cancelada"))
+            case .failed(let reason):
+                logger.error("fsck_fskit -y failed for \(volume.bsdName): \(reason)")
+                return await failure(.mountFailed(reason), restoring: volume)
+            }
         }
 
         // DiskArbitration probes again and, the check having passed, picks the
@@ -168,10 +181,16 @@ public actor MountManager {
         }
         guard let type = mountPointInspector.fileSystemType(atPath: mounted.mountPath),
               Self.isModuleFileSystemType(type) else {
-            // Apple's driver took it again: the module had no claim on this
-            // volume — no partition table, most likely. It stays read-only.
-            logger.warning("\(volume.bsdName) came back mounted by macOS's read-only NTFS")
-            return .failure(.mountFailed("macOS lo montó con su NTFS de solo lectura (¿disco sin tabla de particiones?)"))
+            // Apple's driver took it again. On a partition that means the
+            // module's check (run as root by DiskArbitration) refused it:
+            // Windows holds it. A volume with no partition table the module
+            // never claims at all.
+            guard volume.bsdName.wholeMatch(of: /disk[0-9]+s[0-9]+/) != nil else {
+                logger.warning("\(volume.bsdName) has no partition table — macOS keeps it read-only")
+                return .failure(.mountFailed("macOS lo monta en solo lectura: el disco no tiene tabla de particiones"))
+            }
+            logger.warning("\(volume.bsdName) came back mounted by macOS's read-only NTFS — Windows holds it")
+            return .failure(repair ? .windowsHibernated : .volumeDirty)
         }
         mounted.mountState = .readWrite
         logger.info("Mounted \(volume.volumeName) (\(volume.bsdName)) read-write via \(type)")

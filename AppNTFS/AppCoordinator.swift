@@ -426,8 +426,8 @@ final class AppCoordinator {
         case .appeared(let volume):
             upsert(volume)
             guard autoRemountEnabled, !isIgnored(volume) else { return }
-            // `.appeared` always runs an attempt (never returns nil), so
-            // showing "Montando…" here can't get stuck.
+            // `handle` returns nil while DiskArbitration is still mounting it;
+            // `startOperation` then puts the row back, so "Montando…" can't stick.
             await startOperation(on: volume, replacingAnyCurrent: false) { manager in
                 await manager.handle(event)
             }.value

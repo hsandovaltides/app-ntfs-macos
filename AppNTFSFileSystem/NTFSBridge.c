@@ -204,6 +204,14 @@ static appntfs_volume *mount_with_flags(const appntfs_backend *backend, ntfs_mou
     // has to repeat.
     ntfs_create_lru_caches(volume->ntfs);
     volume->device = state;
+    // Counted once, as ntfs-3g's ntfs_open() does: the count scans all of
+    // $Bitmap (~30 MB on 1 TB), and libntfs-3g keeps free_clusters current as
+    // it allocates and frees. Recounting per statfs cost seconds per operation.
+    if (ntfs_volume_get_free_space(volume->ntfs) != 0) {
+        *error = errno ? errno : EIO;
+        appntfs_unmount(volume);
+        return NULL;
+    }
     return volume;
 }
 
@@ -229,7 +237,6 @@ const char *appntfs_label(appntfs_volume *volume) {
 void appntfs_space(appntfs_volume *volume, uint64_t *cluster_size,
                    uint64_t *total_clusters, uint64_t *free_clusters) {
     ntfs_volume *vol = volume->ntfs;
-    ntfs_volume_get_free_space(vol);
     *cluster_size = vol->cluster_size;
     *total_clusters = (uint64_t)vol->nr_clusters;
     *free_clusters = vol->free_clusters > 0 ? (uint64_t)vol->free_clusters : 0;
