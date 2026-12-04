@@ -4,7 +4,7 @@ App de barra de menú para macOS que monta discos NTFS en lectura/escritura.
 macOS solo lee NTFS; AppNTFS trae su propio sistema de archivos NTFS como
 **extensión FSKit** (`AppNTFSFileSystem.appex`, dentro de la app), construida
 sobre [libntfs-3g](https://github.com/tuxera/ntfs-3g). No usa macFUSE, kext,
-Homebrew ni un helper con privilegios de root.
+Homebrew ni un helper con privilegios de root instalado.
 
 ## Cómo funciona
 
@@ -18,16 +18,24 @@ Homebrew ni un helper con privilegios de root.
   nuestro módulo en lugar del NTFS de solo lectura de Apple: el probe del
   módulo gana. Antes de montar, macOS corre el chequeo del módulo; si Windows
   dejó el volumen tomado, monta el de Apple en solo lectura.
-- **La app** (`AppNTFS/` + `AppNTFSKit/`) cubre el resto. Si un disco quedó
-  montado por el NTFS de Apple, lo desmonta, lo chequea con
-  `fsck_fskit -t appntfs -n` y lo vuelve a montar con `diskutil mount`, para que
-  macOS elija el módulo. Todo como usuario normal.
-  - **Extensión desactivada:** la app muestra cómo activarla.
-  - **Inicio rápido de Windows** (`$LogFile` v2.0): ofrece **Reparar y
-    reintentar**, que corre `fsck_fskit -y`. El módulo descarta la caché de
-    Windows y monta en escritura.
+- **La app** (`AppNTFS/` + `AppNTFSKit/`) cubre el resto, sin chequear ella
+  el disco: como usuario, `fsck_fskit` no puede abrir un disco real (el nodo
+  `/dev/diskNsM` es de root, EACCES; solo las imágenes de disco son del
+  usuario). Si un disco quedó montado por el NTFS de Apple:
+  - **Extensión desactivada:** la app muestra cómo activarla, sin tocar el
+    disco. Lo sabe sin abrirlo: `fsck_fskit` contra un dispositivo inexistente
+    responde "disabled" si está apagada y ENOENT si está encendida.
+  - **Extensión activada:** desmonta y vuelve a montar con `diskutil`, para que
+    macOS decida de nuevo con el chequeo del módulo. Si vuelve como `appntfs`,
+    quedó en escritura.
+  - **Vuelve como `ntfs`:** el chequeo lo rechazó, es decir, Windows lo tiene
+    tomado (inicio rápido, `$LogFile` v2.0). La app ofrece **Reparar y
+    reintentar**, que corre `fsck_fskit -y` como administrador: macOS pide la
+    contraseña cada vez. El módulo descarta la caché de Windows y monta en
+    escritura.
   - **Windows hibernado:** la reparación se niega, y la app pide iniciar
     Windows y apagarlo del todo.
+  - **Volumen todavía sin montar:** la app espera a que macOS termine.
 
 El único paso manual, porque macOS no deja automatizarlo, es **activar la
 extensión una vez**: Ajustes del Sistema → General → Elementos de inicio y
@@ -65,7 +73,7 @@ extensiones → Extensiones del sistema de archivos → **AppNTFS**.
     no es thread-safe.
 - `AppNTFSKit/`: la lógica de la app, testeable con `swift test`.
   - `DiskWatcher`: eventos de DiskArbitration.
-  - `MountManager`: el pipeline unmount → `fsck_fskit` → mount, sobre
+  - `MountManager`: el remontaje con `diskutil` y la reparación, sobre
     `DiskUtilCommand` y `FSKitCheckCommand`.
   - `MountError`, `UpdateChecker`, `AppLogger`.
 - `AppNTFS/`: la app SwiftUI de barra de menú (`AppCoordinator`, `UI/`).
@@ -141,7 +149,7 @@ hdiutil attach dev-tools/ntfs-fixture-multi.sparseimage
 - **Primeros auxilios de Utilidad de Discos no está soportado.** Agregar las
   claves de fsck a `FSPersonalities` hace que fskitd deje de encontrar el
   módulo. La reparación se hace desde la app (o con
-  `fsck_fskit -t appntfs -y /dev/diskNsM`).
+  `sudo fsck_fskit -t appntfs -y /dev/diskNsM`).
 - **macOS reporta el tipo como "MS-DOS (FAT12)"** en `diskutil info`. Es un
   bug cosmético de Apple; `statfs` y DiskArbitration dicen `appntfs`.
 - El deep link a Ajustes del Sistema (`x-apple.systempreferences:...`) es
