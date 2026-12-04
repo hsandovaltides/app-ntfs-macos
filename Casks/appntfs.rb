@@ -32,6 +32,10 @@ cask "appntfs" do
     run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/AppNTFS.app"]
   end
 
+  # Versions up to 0.1.8 registered a root helper (a LaunchDaemon) that an
+  # upgrade leaves behind; removing it needs root, which brew asks for here.
+  uninstall launchctl: "com.appntfs.app.helper"
+
   caveats do
     <<~EOS
       AppNTFS trae su propia extensión de sistema de archivos NTFS: no hace
