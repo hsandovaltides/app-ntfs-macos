@@ -123,7 +123,7 @@ final class NTFSVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperati
     /// FSKit reserves 0–2; NTFS's root is record 5, and records 0–15 are
     /// metadata files that are never exposed, so nothing else collides.
     private static func identifier(_ inode: UInt64) -> FSItem.Identifier {
-        inode == UInt64(APPNTFS_ROOT_INODE) ? .rootDirectory : FSItem.Identifier(inode)
+        inode == UInt64(APPNTFS_ROOT_INODE) ? .rootDirectory : FSItem.Identifier(rawValue: inode)!  // NS_ENUM: never nil; init(_:) is SDK 27-only
     }
 
     // MARK: - PathConf
