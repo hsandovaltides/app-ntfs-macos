@@ -1,105 +1,40 @@
+import Foundation
 import Testing
 @testable import AppNTFSKit
 
 @Suite("MountManager")
 struct MountManagerTests {
-    private static let homebrewPrefix = "/opt/homebrew"
-    private static let ntfs3gBin = "\(homebrewPrefix)/opt/ntfs-3g-mac/bin/ntfs-3g"
-    private static let ntfs3gProbe = "\(homebrewPrefix)/opt/ntfs-3g-mac/bin/ntfs-3g.probe"
-    private static let ntfsfix = "\(homebrewPrefix)/opt/ntfs-3g-mac/bin/ntfsfix"
     private static let diskutil = "/usr/sbin/diskutil"
+    private static let fsck = "/sbin/fsck_fskit"
+    private static let osascript = "/usr/bin/osascript"
+    private static let path = "/tmp/AppNTFSKitTests-MyDrive"
 
     private static let volume = NTFSVolume(
         bsdName: "disk4s1",
         volumeName: "MyDrive",
         volumeUUID: nil,
-        mountPath: "/tmp/AppNTFSKitTests-MyDrive"
+        mountPath: path
     )
 
-    private func readyFileSystem() -> FakeFileSystemProbe {
-        FakeFileSystemProbe(
-            existingPaths: ["\(Self.homebrewPrefix)/Caskroom/macfuse"],
-            executablePaths: ["\(Self.homebrewPrefix)/bin/brew", Self.ntfs3gBin]
-        )
+    private static func result(_ code: Int32, _ stderr: String = "") -> ProcessResult {
+        ProcessResult(exitCode: code, standardOutput: "", standardError: stderr)
     }
 
-    private func readyRunner(overrides: [String: ProcessResult] = [:]) -> FakeProcessRunner {
-        var responses: [String: ProcessResult] = [
-            "/usr/bin/systemextensionsctl": ProcessResult(
-                exitCode: 0, standardOutput: SampleSystemExtensionsOutput.macFUSEApproved, standardError: ""
-            ),
-            Self.ntfs3gProbe: ProcessResult(exitCode: 0, standardOutput: "", standardError: ""),
-            Self.ntfsfix: ProcessResult(exitCode: 0, standardOutput: "", standardError: ""),
-            Self.diskutil: ProcessResult(exitCode: 0, standardOutput: "", standardError: ""),
-            Self.ntfs3gBin: ProcessResult(exitCode: 0, standardOutput: "", standardError: "")
-        ]
-        overrides.forEach { responses[$0] = $1 }
-        return FakeProcessRunner(responses: responses)
+    /// What the enabled probe gets back from a switched-on module.
+    private static let moduleOn = result(ENOENT, "No such file or directory")
+    private static let windowsHolds = result(1, "fsck_fskit: Operation not permitted")
+
+    /// Mounted by Apple's read-only NTFS when the pipeline starts.
+    private static func appleThen(_ after: String?) -> FakeMountPointInspector {
+        FakeMountPointInspector(sequencesByPath: [path: ["ntfs", after]])
     }
 
-    @Test("Full success pipeline mounts the volume read-write")
-    func successfulRemount() async throws {
-        let runner = readyRunner()
-        let manager = MountManager(
-            runner: runner,
-            dependencyChecker: DependencyChecker(
-                runner: runner,
-                fileSystem: readyFileSystem(),
-                helperStatusProbe: FakeHelperServiceStatusProbe(state: .installedAndApproved)
-            ),
-            // Nothing mounted when the pipeline starts, ntfs-3g mounted by the
-            // time it verifies. The verification is not optional: ntfs-3g
-            // daemonizes and exits 0 even when the mount failed, so the mount
-            // table is the only thing that can tell the two apart.
-            mountPointInspector: FakeMountPointInspector.mountedAfterMounting(Self.volume.mountPath),
-            logger: AppLogger()
-        )
-
-        let result = await manager.attemptRemount(Self.volume)
-
-        let mounted = try result.get()
-        #expect(mounted.mountState == .readWrite)
-
-        let executed = await runner.calls.map(\.executable)
-        #expect(executed.contains(Self.ntfs3gProbe))
-        #expect(executed.contains(Self.diskutil))
-        #expect(executed.contains(Self.ntfs3gBin))
-    }
-
-    @Test("Refuses to touch the volume when dependencies aren't ready")
-    func dependenciesNotReady() async {
+    @Test("Already mounted by the module: nothing is touched")
+    func alreadyOurs() async throws {
         let runner = FakeProcessRunner()
         let manager = MountManager(
             runner: runner,
-            dependencyChecker: DependencyChecker(
-                runner: runner,
-                fileSystem: FakeFileSystemProbe(),
-                helperStatusProbe: FakeHelperServiceStatusProbe(state: .notInstalled)
-            ),
-            logger: AppLogger()
-        )
-
-        let result = await manager.attemptRemount(Self.volume)
-
-        guard case .failure(.dependenciesNotReady) = result else {
-            Issue.record("Expected .dependenciesNotReady, got \(result)")
-            return
-        }
-        #expect(await runner.calls.isEmpty)
-    }
-
-    @Test("Skips the whole pipeline when the volume is already ntfs-3g mounted")
-    func alreadyMountedReadWriteIsANoOp() async throws {
-        let runner = readyRunner()
-        let manager = MountManager(
-            runner: runner,
-            dependencyChecker: DependencyChecker(
-                runner: runner,
-                fileSystem: readyFileSystem(),
-                helperStatusProbe: FakeHelperServiceStatusProbe(state: .installedAndApproved)
-            ),
-            mountPointInspector: FakeMountPointInspector(typesByPath: [Self.volume.mountPath: "macfuse"]),
-            logger: AppLogger()
+            mountPointInspector: FakeMountPointInspector(typesByPath: [Self.path: "appntfs"])
         )
 
         let result = await manager.attemptRemount(Self.volume)
@@ -108,324 +43,129 @@ struct MountManagerTests {
         #expect(await runner.calls.isEmpty)
     }
 
-    @Test("The explicit repair action still runs even if something is mounted there")
-    func repairIgnoresAlreadyMounted() async {
-        let runner = readyRunner()
-        let manager = MountManager(
-            runner: runner,
-            dependencyChecker: DependencyChecker(
-                runner: runner,
-                fileSystem: readyFileSystem(),
-                helperStatusProbe: FakeHelperServiceStatusProbe(state: .installedAndApproved)
-            ),
-            mountPointInspector: FakeMountPointInspector(typesByPath: [Self.volume.mountPath: "macfuse"]),
-            logger: AppLogger()
-        )
-
-        _ = await manager.fixAndRemount(Self.volume)
-
-        #expect(await runner.calls.contains { $0.executable == Self.ntfsfix })
-    }
-
-    @Test("A dependencies-not-ready failure doesn't suppress a later retry")
-    func dependenciesNotReadyDoesNotSuppressRetry() async {
+    @Test("A volume DiskArbitration is still mounting is left alone")
+    func notMountedYet() async {
         let runner = FakeProcessRunner()
-        let manager = MountManager(
-            runner: runner,
-            dependencyChecker: DependencyChecker(
-                runner: runner,
-                fileSystem: FakeFileSystemProbe(),
-                helperStatusProbe: FakeHelperServiceStatusProbe(state: .notInstalled)
-            ),
-            logger: AppLogger()
-        )
+        let manager = MountManager(runner: runner, mountPointInspector: FakeMountPointInspector())
 
-        let first = await manager.handle(.appeared(Self.volume))
-        guard case .failure(.dependenciesNotReady) = first else {
-            Issue.record("Expected .dependenciesNotReady, got \(String(describing: first))")
-            return
-        }
-
-        // Unlike a real mount failure, this volume was never added to
-        // `handledByUs` (nothing touched the disk), so a subsequent event
-        // must be allowed to try again rather than returning nil.
-        let second = await manager.handle(.descriptionChanged(Self.volume))
-        guard case .failure(.dependenciesNotReady) = second else {
-            Issue.record("Expected the retry to run and fail again, got \(String(describing: second))")
-            return
-        }
+        #expect(await manager.handle(.appeared(Self.volume)) == nil)
+        #expect(await runner.calls.isEmpty)
     }
 
-    @Test("Leaves a dirty (Windows-hibernated) volume read-only, restored after probing")
-    func dirtyVolumeIsRestoredReadOnly() async {
-        let runner = readyRunner(overrides: [
-            Self.ntfs3gProbe: ProcessResult(exitCode: 1, standardOutput: "", standardError: "dirty")
-        ])
-        let manager = MountManager(
-            runner: runner,
-            dependencyChecker: DependencyChecker(
-                runner: runner,
-                fileSystem: readyFileSystem(),
-                helperStatusProbe: FakeHelperServiceStatusProbe(state: .installedAndApproved)
-            ),
-            logger: AppLogger()
-        )
+    @Test("Apple's read-only mount is remounted so macOS picks the module")
+    func remountsWithModule() async throws {
+        let runner = FakeProcessRunner(responses: [Self.fsck: Self.moduleOn])
+        let manager = MountManager(runner: runner, mountPointInspector: Self.appleThen("appntfs"))
 
-        let result = await manager.attemptRemount(Self.volume)
+        let mounted = try await manager.attemptRemount(Self.volume).get()
 
-        guard case .failure(.volumeDirty) = result else {
-            Issue.record("Expected .volumeDirty, got \(result)")
-            return
-        }
-        // ntfs-3g.probe needs the volume unmounted first (see MountManager's
-        // doc comment), so diskutil unmount/mount both still run — only the
-        // actual read-write mount (ntfs-3g itself) must never be invoked.
-        let executed = await runner.calls.map(\.executable)
-        #expect(executed.filter { $0 == Self.diskutil }.count == 2)
-        #expect(executed.contains(Self.ntfs3gBin) == false)
-    }
-
-    @Test("A failed attempt doesn't loop on its own restoreReadOnly-triggered event")
-    func failedAttemptDoesNotLoop() async {
-        let runner = readyRunner(overrides: [
-            Self.ntfs3gProbe: ProcessResult(exitCode: 1, standardOutput: "", standardError: "dirty")
-        ])
-        let manager = MountManager(
-            runner: runner,
-            dependencyChecker: DependencyChecker(
-                runner: runner,
-                fileSystem: readyFileSystem(),
-                helperStatusProbe: FakeHelperServiceStatusProbe(state: .installedAndApproved)
-            ),
-            logger: AppLogger()
-        )
-
-        let first = await manager.handle(.appeared(Self.volume))
-        guard case .failure(.volumeDirty) = first else {
-            Issue.record("Expected first attempt to fail with .volumeDirty, got \(String(describing: first))")
-            return
-        }
-
-        // Simulates the DiskDescriptionChanged event that restoreReadOnly's
-        // own `diskutil mount` triggers — without the fix this would re-run
-        // the whole pipeline indefinitely.
-        let second = await manager.handle(.descriptionChanged(Self.volume))
-        #expect(second == nil)
-
-        let probeCallCount = await runner.calls.filter { $0.executable == Self.ntfs3gProbe }.count
-        #expect(probeCallCount == 1)
-    }
-
-    @Test("fixAndRemount clears the dirty flag via ntfsfix, then mounts read-write")
-    func fixAndRemountSucceeds() async throws {
-        let runner = readyRunner()
-        let manager = MountManager(
-            runner: runner,
-            dependencyChecker: DependencyChecker(
-                runner: runner,
-                fileSystem: readyFileSystem(),
-                helperStatusProbe: FakeHelperServiceStatusProbe(state: .installedAndApproved)
-            ),
-            // The repair path skips the "already mounted?" check entirely, so
-            // the only stat here is the post-mount verification.
-            mountPointInspector: FakeMountPointInspector(
-                typesByPath: [Self.volume.mountPath: "macfuse"]
-            ),
-            logger: AppLogger()
-        )
-
-        let result = await manager.fixAndRemount(Self.volume)
-
-        let mounted = try result.get()
         #expect(mounted.mountState == .readWrite)
-
-        let executed = await runner.calls.map(\.executable)
-        #expect(executed.contains(Self.ntfsfix))
-        #expect(executed.contains(Self.ntfs3gProbe))
-        #expect(executed.contains(Self.ntfs3gBin))
-    }
-
-    @Test("fixAndRemount falls back to read-only when ntfsfix itself fails")
-    func fixAndRemountFailure() async {
-        let runner = readyRunner(overrides: [
-            Self.ntfsfix: ProcessResult(exitCode: 1, standardOutput: "", standardError: "still broken")
+        #expect(await runner.calls.map(\.arguments) == [
+            ["-t", "appntfs", "-n", "/dev/appntfs-enabled-probe"],
+            ["unmount", Self.path],
+            ["mount", "disk4s1"],
+            ["info", "-plist", "disk4s1"],
         ])
-        let manager = MountManager(
-            runner: runner,
-            dependencyChecker: DependencyChecker(
-                runner: runner,
-                fileSystem: readyFileSystem(),
-                helperStatusProbe: FakeHelperServiceStatusProbe(state: .installedAndApproved)
-            ),
-            logger: AppLogger()
-        )
-
-        let result = await manager.fixAndRemount(Self.volume)
-
-        guard case .failure(.mountFailed) = result else {
-            Issue.record("Expected .mountFailed, got \(result)")
-            return
-        }
-        let executed = await runner.calls.map(\.executable)
-        #expect(executed.contains(Self.ntfs3gProbe) == false)
-        #expect(executed.contains(Self.ntfs3gBin) == false)
     }
 
-    @Test("Falls back to a native read-only remount when mount_ntfs-3g fails")
-    func mountFailureFallsBackToReadOnly() async {
-        let runner = readyRunner(overrides: [
-            Self.ntfs3gBin: ProcessResult(exitCode: 1, standardOutput: "", standardError: "boom")
+    @Test("Coming back on Apple's driver means Windows holds it: offer the repair")
+    func windowsFastStartup() async {
+        let runner = FakeProcessRunner(responses: [Self.fsck: Self.moduleOn])
+        let manager = MountManager(runner: runner, mountPointInspector: Self.appleThen("ntfs"))
+
+        #expect(await manager.attemptRemount(Self.volume) == .failure(.volumeDirty))
+    }
+
+    @Test("Without a partition table it is not Windows' doing")
+    func partitionless() async {
+        let runner = FakeProcessRunner(responses: [Self.fsck: Self.moduleOn])
+        let manager = MountManager(runner: runner, mountPointInspector: Self.appleThen("ntfs"))
+        let whole = NTFSVolume(bsdName: "disk5", volumeName: "Raw", volumeUUID: nil, mountPath: Self.path)
+
+        guard case .failure(.mountFailed) = await manager.attemptRemount(whole) else {
+            Issue.record("expected .mountFailed")
+            return
+        }
+    }
+
+    @Test("A module that is switched off is reported without touching the volume")
+    func moduleOff() async {
+        let runner = FakeProcessRunner(responses: [
+            Self.fsck: Self.result(EINVAL, "Module com.appntfs.app.fsmodule is disabled!"),
         ])
-        let manager = MountManager(
-            runner: runner,
-            dependencyChecker: DependencyChecker(
-                runner: runner,
-                fileSystem: readyFileSystem(),
-                helperStatusProbe: FakeHelperServiceStatusProbe(state: .installedAndApproved)
-            ),
-            logger: AppLogger()
-        )
+        let manager = MountManager(runner: runner, mountPointInspector: Self.appleThen("ntfs"))
 
-        let result = await manager.attemptRemount(Self.volume)
-
-        guard case .failure(.mountFailed) = result else {
-            Issue.record("Expected .mountFailed (with successful RO fallback), got \(result)")
-            return
-        }
-        let diskutilCalls = await runner.calls.filter { $0.executable == Self.diskutil }
-        #expect(diskutilCalls.count == 2)
+        #expect(await manager.attemptRemount(Self.volume) == .failure(.moduleNotEnabled))
+        #expect(await runner.calls.count == 1)
     }
 
-    @Test("A mount that exits 0 without mounting anything is treated as a failure")
-    func exitCodeZeroIsNotEnough() async {
-        // ntfs-3g daemonizes: the parent exits 0 before the child knows
-        // whether the mount took, so a mount that failed outright still
-        // reports success. Measured directly — a mount rejected with "File
-        // system extension not enabled" exited 0 with an empty stderr. Only
-        // the mount table can tell the two apart.
-        let runner = readyRunner()
-        let manager = MountManager(
-            runner: runner,
-            dependencyChecker: DependencyChecker(
-                runner: runner,
-                fileSystem: readyFileSystem(),
-                helperStatusProbe: FakeHelperServiceStatusProbe(state: .installedAndApproved)
-            ),
-            // Nothing at the mount path, before or after.
-            mountPointInspector: FakeMountPointInspector(),
-            logger: AppLogger()
-        )
+    @Test("The repair runs fsck -y as administrator, then mounts")
+    func repair() async throws {
+        let runner = FakeProcessRunner()
+        let manager = MountManager(runner: runner, mountPointInspector: Self.appleThen("appntfs"))
 
-        let result = await manager.attemptRemount(Self.volume)
+        _ = try await manager.fixAndRemount(Self.volume).get()
 
-        guard case .failure(.mountFailed) = result else {
-            Issue.record("Expected .mountFailed despite ntfs-3g exiting 0, got \(result)")
-            return
-        }
-        // And the volume was handed back to the native read-only driver
-        // rather than left unmounted.
-        let diskutilCalls = await runner.calls.filter { $0.executable == Self.diskutil }
-        #expect(diskutilCalls.count == 2)
+        let script = await runner.calls.first { $0.executable == Self.osascript }?.arguments.last
+        #expect(script == "do shell script \"/sbin/fsck_fskit -t appntfs -y /dev/disk4s1\" with administrator privileges")
     }
 
-    @Test("A volume mounted as native read-only ntfs doesn't count as mounted")
-    func nativeReadOnlyIsNotASuccessfulMount() async {
-        let runner = readyRunner()
-        let manager = MountManager(
-            runner: runner,
-            dependencyChecker: DependencyChecker(
-                runner: runner,
-                fileSystem: readyFileSystem(),
-                helperStatusProbe: FakeHelperServiceStatusProbe(state: .installedAndApproved)
-            ),
-            // `ntfs` is the native read-only driver — the state the pipeline
-            // exists to replace. Accepting it would report a read-only volume
-            // to the user as read-write.
-            mountPointInspector: FakeMountPointInspector(
-                sequencesByPath: [Self.volume.mountPath: [nil, "ntfs"]]
-            ),
-            logger: AppLogger()
-        )
+    @Test("A repair Windows still refuses means it is hibernated")
+    func hibernated() async {
+        let runner = FakeProcessRunner(responses: [Self.osascript: Self.windowsHolds])
+        let manager = MountManager(runner: runner, mountPointInspector: Self.appleThen("ntfs"))
 
-        let result = await manager.attemptRemount(Self.volume)
-
-        guard case .failure(.mountFailed) = result else {
-            Issue.record("Expected .mountFailed for a native ntfs mount, got \(result)")
-            return
-        }
+        #expect(await manager.fixAndRemount(Self.volume) == .failure(.windowsHibernated))
+        // Restored: the last call puts the read-only mount back.
+        #expect(await runner.calls.last?.arguments == ["mount", "disk4s1"])
     }
 
-    @Test("FSKit is tried first and the kext takes over when it doesn't mount")
-    func fallsBackFromFSKitToKext() async {
-        let fskitExtension =
-            "\(FuseBackendAvailability.macFUSEExtensionsDirectory)/\(FuseBackendAvailability.macFUSEFSKitExtensionName)"
-        let fileSystem = FakeFileSystemProbe(
-            existingPaths: ["\(Self.homebrewPrefix)/Caskroom/macfuse", fskitExtension],
-            executablePaths: ["\(Self.homebrewPrefix)/bin/brew", Self.ntfs3gBin]
-        )
-        let runner = readyRunner()
-        let manager = MountManager(
-            runner: runner,
-            dependencyChecker: DependencyChecker(
-                runner: runner,
-                fileSystem: fileSystem,
-                helperStatusProbe: FakeHelperServiceStatusProbe(state: .installedAndApproved),
-                operatingSystemIsAtLeast: { _ in true }
-            ),
-            // Nothing mounted at the start; still nothing after the FSKit
-            // attempt (the extension is present but switched off — the exact
-            // situation this fallback exists for); mounted after the kext one.
-            mountPointInspector: FakeMountPointInspector(
-                sequencesByPath: [Self.volume.mountPath: [nil, nil, "macfuse"]]
-            ),
-            logger: AppLogger()
-        )
+    @Test("Cancelling the password prompt restores the read-only mount")
+    func repairCancelled() async {
+        let runner = FakeProcessRunner(responses: [
+            Self.osascript: Self.result(1, "execution error: User canceled. (-128)"),
+        ])
+        let manager = MountManager(runner: runner, mountPointInspector: Self.appleThen("ntfs"))
 
-        let result = await manager.attemptRemount(Self.volume)
-
-        guard case .success(let mounted) = result else {
-            Issue.record("Expected the kext attempt to succeed, got \(result)")
-            return
-        }
-        #expect(mounted.mountState == .readWrite)
-
-        let mountCalls = await runner.calls.filter { $0.executable == Self.ntfs3gBin }
-        #expect(mountCalls.count == 2)
-        #expect(mountCalls.first?.arguments.contains { $0.contains("backend=fskit") } == true)
-        #expect(mountCalls.last?.arguments.contains { $0.contains("backend=") } == false)
+        #expect(await manager.fixAndRemount(Self.volume) == .failure(.mountFailed("Reparación cancelada")))
+        #expect(await runner.calls.last?.arguments == ["mount", "disk4s1"])
     }
 
-    @Test("The kext is the only attempt when FSKit isn't available")
-    func kextOnlyWithoutFSKit() async {
-        let runner = readyRunner()
-        let manager = MountManager(
-            runner: runner,
-            dependencyChecker: DependencyChecker(
-                runner: runner,
-                fileSystem: readyFileSystem(),
-                helperStatusProbe: FakeHelperServiceStatusProbe(state: .installedAndApproved)
-            ),
-            mountPointInspector: FakeMountPointInspector.mountedAfterMounting(Self.volume.mountPath),
-            logger: AppLogger()
-        )
+    @Test("Only a slice name reaches the root shell")
+    func rejectsInjectedDeviceName() async throws {
+        let runner = FakeProcessRunner()
+        let outcome = try await FSKitCheckCommand(runner: runner).repairAsAdministrator(bsdName: "disk4s1; rm -rf /")
 
-        _ = await manager.attemptRemount(Self.volume)
-
-        let mountCalls = await runner.calls.filter { $0.executable == Self.ntfs3gBin }
-        #expect(mountCalls.count == 1)
-        #expect(mountCalls.first?.arguments.contains { $0.contains("backend=") } == false)
+        guard case .failed = outcome else { Issue.record("expected .failed"); return }
+        #expect(await runner.calls.isEmpty)
     }
 
-    @Test("Only FUSE mounts count as a successful read-write mount")
-    func fuseFileSystemTypeRecognition() {
-        #expect(MountManager.isFuseFileSystemType("macfuse"))
-        #expect(MountManager.isFuseFileSystemType("MACFUSE"))
-        #expect(MountManager.isFuseFileSystemType("fuse-t"))
-        // The FSKit module registers a "macFUSE (FSKit)" personality; its
-        // exact statfs name hasn't been observed here, hence the loose match.
-        #expect(MountManager.isFuseFileSystemType("macFUSE (FSKit)"))
-        #expect(!MountManager.isFuseFileSystemType("ntfs"))
-        #expect(!MountManager.isFuseFileSystemType("apfs"))
-        #expect(!MountManager.isFuseFileSystemType("exfat"))
+    @Test("A failed unmount stops before remounting")
+    func unmountFails() async {
+        let runner = FakeProcessRunner(responses: [Self.fsck: Self.moduleOn, Self.diskutil: Self.result(1, "busy")])
+        let manager = MountManager(runner: runner, mountPointInspector: Self.appleThen(nil))
+
+        #expect(await manager.attemptRemount(Self.volume) == .failure(.unmountFailed("busy")))
+        #expect(await runner.calls.count == 2)
+    }
+
+    @Test("A failed attempt doesn't loop on its own description-changed event")
+    func noLoop() async {
+        let runner = FakeProcessRunner(responses: [Self.fsck: Self.moduleOn])
+        let manager = MountManager(runner: runner, mountPointInspector: Self.appleThen("ntfs"))
+
+        _ = await manager.handle(.appeared(Self.volume))
+        let again = await manager.handle(.descriptionChanged(Self.volume))
+
+        #expect(again == nil)
+    }
+
+    @Test("fsck_fskit outcomes")
+    func outcomes() {
+        #expect(FSKitCheckCommand.outcome(of: Self.result(0)) == .clean)
+        #expect(FSKitCheckCommand.outcome(of: Self.windowsHolds) == .windowsHoldsVolume)
+        #expect(FSKitCheckCommand.outcome(of: Self.result(EINVAL)) == .moduleUnavailable)
+        #expect(FSKitCheckCommand.outcome(of: Self.moduleOn) != .moduleUnavailable)
+        #expect(FSKitCheckCommand.outcome(of: Self.result(8, "boom")) == .failed("boom\n"))
     }
 }

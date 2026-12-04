@@ -9,6 +9,11 @@ import FSKit
 final class NTFSItem: FSItem {
     let inode: UInt64
     var parent: UInt64
+    /// Between openItem and the closeItem that leaves no modes open.
+    var isOpen = false
+    /// Removed while open: its last name was swapped for `orphanName` so the
+    /// data outlives the removal until it's closed, as unlink(2) promises.
+    var isOrphan = false
 
     init(inode: UInt64, parent: UInt64) {
         self.inode = inode
@@ -19,7 +24,7 @@ final class NTFSItem: FSItem {
 
 /// NTFS volume over libntfs-3g, read-write unless mounted read-only.
 final class NTFSVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperations,
-                        FSVolume.ReadWriteOperations, @unchecked Sendable {
+                        FSVolume.ReadWriteOperations, FSVolume.XattrOperations, @unchecked Sendable {
     private let device: BlockDevice
     private var handle: NTFSHandle?
     /// One FSItem per live inode, so FSKit sees the same object for the same
@@ -70,6 +75,51 @@ final class NTFSVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperati
         items[inode] = nil
     }
 
+    // MARK: - Orphans
+
+    /// Hidden name in the root for files removed while open. Any left by a
+    /// crash are removed at the next read-write mount.
+    private static let orphanPrefix = ".appntfs-deleted-"
+    private static let root = UInt64(APPNTFS_ROOT_INODE)
+
+    private static func orphanName(_ item: NTFSItem) -> String { orphanPrefix + String(item.inode) }
+
+    /// When `item` is an open file about to lose its last name, moves that name
+    /// to a hidden one instead, which nil says isn't the case.
+    private func orphanIfOpen(_ item: NTFSItem, in directory: UInt64, named name: String, _ handle: NTFSHandle) -> Int32? {
+        var source = appntfs_attributes()
+        guard item.isOpen, !item.isOrphan, appntfs_getattr(handle.pointer, item.inode, &source) == 0,
+              source.is_directory == 0, source.link_count <= 1 else { return nil }
+        let result = appntfs_rename(handle.pointer, directory, name, Self.root, Self.orphanName(item))
+        guard result == 0 else { return result }
+        _ = appntfs_set_hidden(handle.pointer, item.inode, 1)
+        item.isOrphan = true
+        item.parent = Self.root
+        return 0
+    }
+
+    /// Removes an orphan's hidden name, freeing its data.
+    private func reap(_ item: NTFSItem, _ handle: NTFSHandle) {
+        guard item.isOrphan, handle.readOnly == false else { return }
+        item.isOrphan = false
+        let result = appntfs_remove(handle.pointer, Self.root, Self.orphanName(item))
+        if result != 0 { log.error("removing orphan inode \(item.inode) failed: \(result)") }
+    }
+
+    /// Orphans a crash left behind; their files were already removed.
+    private static func removeOrphans(_ handle: NTFSHandle) {
+        let list = EntryList()
+        _ = appntfs_readdir(handle.pointer, root, Unmanaged.passUnretained(list).toOpaque()) { context, name, inode, isDirectory in
+            let list = Unmanaged<EntryList>.fromOpaque(context!).takeUnretainedValue()
+            list.entries.append((String(cString: name!), inode, isDirectory != 0))
+            return 0
+        }
+        for entry in list.entries where entry.name.hasPrefix(orphanPrefix) && !entry.isDirectory {
+            let result = appntfs_remove(handle.pointer, root, entry.name)
+            log.info("removed leftover orphan \(entry.name, privacy: .public): \(result)")
+        }
+    }
+
     /// FSKit reserves 0–2; NTFS's root is record 5, and records 0–15 are
     /// metadata files that are never exposed, so nothing else collides.
     private static func identifier(_ inode: UInt64) -> FSItem.Identifier {
@@ -82,6 +132,10 @@ final class NTFSVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperati
     var maximumNameLength: Int { 255 }
     var restrictsOwnershipChanges: Bool { false }
     var truncatesLongNames: Bool { false }
+    // libntfs-3g sizes are s64, as on most file systems (_PC_FILESIZEBITS).
+    var maximumFileSizeInBits: Int { 64 }
+    // Named streams can be larger; 4 GB is plenty for an extended attribute.
+    var maximumXattrSizeInBits: Int { 32 }
 
     // MARK: - Common
 
@@ -100,7 +154,11 @@ final class NTFSVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperati
         var clusterSize: UInt64 = 0, total: UInt64 = 0, free: UInt64 = 0
         handle.queue.sync { appntfs_space(handle.pointer, &clusterSize, &total, &free) }
         result.blockSize = Int(clusterSize)
-        result.ioSize = Int(clusterSize)
+        // The kernel sizes its read/write requests from this. Each request is
+        // a full libntfs-3g call, so cluster-sized ones (4 KB) cap writes near
+        // 460 MB/s in the bridge alone; 1 MB ones don't register
+        // (dev-tools: ntfs-bridge-check bench).
+        result.ioSize = 1 << 20
         result.totalBlocks = total
         result.freeBlocks = free
         result.availableBlocks = free
@@ -120,7 +178,8 @@ final class NTFSVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperati
 
     func reclaimItem(_ item: FSItem, replyHandler: @escaping ((any Error)?) -> Void) {
         guard let item = item as? NTFSItem else { return replyHandler(nil) }
-        perform(replyHandler) { [self] _ in
+        perform(replyHandler) { [self] handle in
+            reap(item, handle)
             // A newer item may already hold this inode (see `forget`).
             if items[item.inode] === item {
                 items[item.inode] = nil
@@ -146,6 +205,7 @@ final class NTFSVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperati
             let handle = try NTFSHandle(device: device, readOnly: wantsReadOnly(options))
             self.handle = handle
             handle.queue.sync {
+                if !handle.readOnly { Self.removeOrphans(handle) }
                 name = FSFileName(string: handle.label)
                 replyHandler(item(inode: UInt64(APPNTFS_ROOT_INODE), parent: UInt64(APPNTFS_ROOT_INODE)), nil)
             }
@@ -195,8 +255,13 @@ final class NTFSVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperati
     private static func attributes(of item: NTFSItem, _ handle: NTFSHandle) -> (attributes: FSItem.Attributes?, error: (any Error)?) {
         var source = appntfs_attributes()
         let result = appntfs_getattr(handle.pointer, item.inode, &source)
-        guard result == 0 else { return (nil, error(result)) }
-        return (attributes(source, parent: item.parent), nil)
+        guard result == 0 else {
+            log.error("getattr of inode \(item.inode) failed: \(result)")
+            return (nil, error(result))
+        }
+        let attributes = attributes(source, parent: item.parent)
+        if item.isOrphan { attributes.linkCount = 0 }
+        return (attributes, nil)
     }
 
     private static func attributes(_ source: appntfs_attributes, parent: UInt64) -> FSItem.Attributes {
@@ -283,11 +348,22 @@ final class NTFSVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperati
     }
 
     func openItem(_ item: FSItem, modes: FSVolume.OpenModes, replyHandler: @escaping ((any Error)?) -> Void) {
-        replyHandler(modes.contains(.write) && handle?.readOnly == true ? Self.error(EROFS) : nil)
+        guard let item = item as? NTFSItem else { return replyHandler(Self.error(EINVAL)) }
+        if modes.contains(.write) && handle?.readOnly == true { return replyHandler(Self.error(EROFS)) }
+        perform(replyHandler) { _ in
+            item.isOpen = true
+            replyHandler(nil)
+        }
     }
 
+    /// `modes` are the ones still open; none left means closed.
     func closeItem(_ item: FSItem, modes: FSVolume.OpenModes, replyHandler: @escaping ((any Error)?) -> Void) {
-        replyHandler(nil)
+        guard let item = item as? NTFSItem, modes.isEmpty else { return replyHandler(nil) }
+        perform(replyHandler) { [self] handle in
+            item.isOpen = false
+            reap(item, handle)
+            replyHandler(nil)
+        }
     }
 
     func read(from item: FSItem, at offset: off_t, length: Int, into buffer: FSMutableFileDataBuffer,
@@ -340,7 +416,16 @@ final class NTFSVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperati
         // In appntfs_set_times's argument order; NULL leaves a time as it is.
         let kinds: [FSItem.Attribute] = [.birthTime, .modifyTime, .changeTime, .accessTime]
         if kinds.contains(where: request.isValid) {
-            var times = [request.birthTime, request.modifyTime, request.changeTime, request.accessTime]
+            // Only valid ones are read: FSKit faults on reading any other.
+            var times = kinds.map { kind -> timespec in
+                guard request.isValid(kind) else { return timespec() }
+                switch kind {
+                case .birthTime: return request.birthTime
+                case .modifyTime: return request.modifyTime
+                case .changeTime: return request.changeTime
+                default: return request.accessTime
+                }
+            }
             result = times.withUnsafeMutableBufferPointer { buffer in
                 let base = buffer.baseAddress!
                 let pointers = kinds.indices.map { request.isValid(kinds[$0]) ? base + $0 : nil }
@@ -430,9 +515,25 @@ final class NTFSVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperati
             return replyHandler(nil, Self.error(EINVAL))
         }
         performWrite({ replyHandler(nil, $0) }) { [self] handle in
+            // An open file being replaced (a safe save) keeps its data, as
+            // with remove; on failure its name goes back.
+            let replaced = (overItem as? NTFSItem).flatMap { $0.inode == item.inode ? nil : $0 }
+            var orphaned = false
+            if let replaced, let result = orphanIfOpen(replaced, in: destination.inode, named: to, handle) {
+                guard result == 0 else { return replyHandler(nil, Self.error(result)) }
+                orphaned = true
+            }
             let result = appntfs_rename(handle.pointer, source.inode, from, destination.inode, to)
-            guard result == 0 else { return replyHandler(nil, Self.error(result)) }
-            if let replaced = overItem as? NTFSItem, replaced.inode != item.inode {
+            guard result == 0 else {
+                if orphaned, let replaced {
+                    replaced.isOrphan = false
+                    replaced.parent = destination.inode
+                    _ = appntfs_rename(handle.pointer, Self.root, Self.orphanName(replaced), destination.inode, to)
+                    _ = appntfs_set_hidden(handle.pointer, replaced.inode, 0)
+                }
+                return replyHandler(nil, Self.error(result))
+            }
+            if let replaced, !orphaned {
                 forget(replaced.inode)
             }
             item.parent = destination.inode
@@ -446,6 +547,9 @@ final class NTFSVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperati
             return replyHandler(Self.error(EINVAL))
         }
         performWrite(replyHandler) { [self] handle in
+            if let result = orphanIfOpen(item, in: directory.inode, named: string, handle) {
+                return replyHandler(result == 0 ? nil : Self.error(result))
+            }
             let result = appntfs_remove(handle.pointer, directory.inode, string)
             guard result == 0 else { return replyHandler(Self.error(result)) }
             // With other hard links left the record lives on; looking it up
@@ -457,5 +561,68 @@ final class NTFSVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperati
 
     func readSymbolicLink(_ item: FSItem, replyHandler: @escaping (FSFileName?, (any Error)?) -> Void) {
         replyHandler(nil, Self.error(EINVAL))
+    }
+}
+
+// MARK: - Extended attributes
+
+/// Stored as NTFS named streams, as ntfs-3g does on macOS: otherwise macOS
+/// falls back to ._ files, which Windows shows.
+extension NTFSVolume {
+    private final class NameList {
+        var names: [FSFileName] = []
+    }
+
+    func getXattr(named name: FSFileName, of item: FSItem,
+                  replyHandler: @escaping (Data?, (any Error)?) -> Void) {
+        guard let item = item as? NTFSItem, let name = name.string else {
+            return replyHandler(nil, Self.error(EINVAL))
+        }
+        perform({ replyHandler(nil, $0) }) { handle in
+            // The queue is serial, so the value can't change between the calls.
+            let length = appntfs_xattr_get(handle.pointer, item.inode, name, nil, 0)
+            guard length >= 0 else { return replyHandler(nil, Self.error(Int32(-length))) }
+            var value = Data(count: Int(length))
+            let read = value.withUnsafeMutableBytes {
+                appntfs_xattr_get(handle.pointer, item.inode, name, $0.baseAddress, UInt64(length))
+            }
+            replyHandler(read < 0 ? nil : value, read < 0 ? Self.error(Int32(-read)) : nil)
+        }
+    }
+
+    func setXattr(named name: FSFileName, to value: Data?, on item: FSItem,
+                  policy: FSVolume.SetXattrPolicy, replyHandler: @escaping ((any Error)?) -> Void) {
+        guard let item = item as? NTFSItem, let name = name.string else {
+            return replyHandler(Self.error(EINVAL))
+        }
+        let mode: Int32
+        switch policy {
+        case .mustCreate: mode = Int32(APPNTFS_XATTR_CREATE)
+        case .mustReplace: mode = Int32(APPNTFS_XATTR_REPLACE)
+        case .delete: mode = -1
+        default: mode = Int32(APPNTFS_XATTR_ALWAYS)
+        }
+        guard mode < 0 || value != nil else { return replyHandler(Self.error(EINVAL)) }
+        performWrite(replyHandler) { handle in
+            let result = mode < 0
+                ? appntfs_xattr_remove(handle.pointer, item.inode, name)
+                : value!.withUnsafeBytes {
+                    appntfs_xattr_set(handle.pointer, item.inode, name, $0.baseAddress, UInt64($0.count), mode)
+                }
+            replyHandler(result == 0 ? nil : Self.error(result))
+        }
+    }
+
+    func listXattrs(of item: FSItem, replyHandler: @escaping ([FSFileName]?, (any Error)?) -> Void) {
+        guard let item = item as? NTFSItem else { return replyHandler(nil, Self.error(EINVAL)) }
+        perform({ replyHandler(nil, $0) }) { handle in
+            let list = NameList()
+            let result = appntfs_xattr_list(handle.pointer, item.inode, Unmanaged.passUnretained(list).toOpaque()) {
+                context, name in
+                let list = Unmanaged<NameList>.fromOpaque(context!).takeUnretainedValue()
+                list.names.append(FSFileName(string: String(cString: name!)))
+            }
+            replyHandler(result == 0 ? list.names : nil, result == 0 ? nil : Self.error(result))
+        }
     }
 }

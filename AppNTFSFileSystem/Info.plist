@@ -24,33 +24,18 @@
 	<dict>
 		<key>EXExtensionPointIdentifier</key>
 		<string>com.apple.fskit.fsmodule</string>
-		<key>FSShortName</key>
-		<string>appntfs</string>
-		<key>FSSupportsBlockResources</key>
-		<true/>
-		<key>FSVolumeAlwaysIgnoreOwnership</key>
-		<true/>
 		<key>FSActivateOptionSyntax</key>
 		<dict>
 			<key>shortOptions</key>
 			<string>o:</string>
 		</dict>
-		<!-- Same partition types Apple's read-only ntfs.fs claims, with a lower
-		     FSProbeOrder so this module is asked first. -->
+		<key>FSCheckOptionSyntax</key>
+		<dict>
+			<key>shortOptions</key>
+			<string>pynq</string>
+		</dict>
 		<key>FSMediaTypes</key>
 		<dict>
-			<key>Windows_NTFS</key>
-			<dict>
-				<key>FSMediaProperties</key>
-				<dict>
-					<key>Content Hint</key>
-					<string>Windows_NTFS</string>
-					<key>Leaf</key>
-					<true/>
-				</dict>
-				<key>FSProbeOrder</key>
-				<integer>500</integer>
-			</dict>
 			<key>EBD0A0A2-B9E5-4433-87C0-68B6B72699C7</key>
 			<dict>
 				<key>FSMediaProperties</key>
@@ -63,6 +48,18 @@
 				<key>FSProbeOrder</key>
 				<integer>1500</integer>
 			</dict>
+			<key>Windows_NTFS</key>
+			<dict>
+				<key>FSMediaProperties</key>
+				<dict>
+					<key>Content Hint</key>
+					<string>Windows_NTFS</string>
+					<key>Leaf</key>
+					<true/>
+				</dict>
+				<key>FSProbeOrder</key>
+				<integer>500</integer>
+			</dict>
 		</dict>
 		<key>FSPersonalities</key>
 		<dict>
@@ -72,6 +69,12 @@
 				<string>NTFS (AppNTFS)</string>
 			</dict>
 		</dict>
+		<key>FSShortName</key>
+		<string>appntfs</string>
+		<key>FSSupportsBlockResources</key>
+		<true/>
+		<key>FSVolumeAlwaysIgnoreOwnership</key>
+		<true/>
 	</dict>
 </dict>
 </plist>

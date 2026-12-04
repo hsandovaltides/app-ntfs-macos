@@ -1,8 +1,12 @@
 import Foundation
 
 public enum MountError: Error, Sendable, Equatable {
-    case dependenciesNotReady(DependencyStatus)
+    /// AppNTFS's file system extension is switched off (or missing).
+    case moduleNotEnabled
+    /// Windows keeps the volume: fast startup, repairable from here.
     case volumeDirty
+    /// Windows is hibernated: only resuming and shutting it down frees it.
+    case windowsHibernated
     case unmountFailed(String)
     case mountFailed(String)
     case mountFailedAndFallbackFailed(mountError: String, fallbackError: String)
@@ -22,10 +26,12 @@ extension MountError: CustomStringConvertible {
     /// to think of opening.
     public var description: String {
         switch self {
-        case .dependenciesNotReady:
-            return "Faltan dependencias (macFUSE/ntfs-3g)"
+        case .moduleNotEnabled:
+            return "Activá la extensión de AppNTFS para montar en escritura"
         case .volumeDirty:
-            return "Hibernación de Windows detectada — no se remonta en escritura"
+            return "Windows dejó el disco en uso (inicio rápido) — solo lectura"
+        case .windowsHibernated:
+            return "Windows está hibernado: inicialo y apagalo por completo"
         case .unmountFailed(let detail):
             return Self.compose("No se pudo desmontar", detail)
         case .mountFailed(let detail):
@@ -52,9 +58,7 @@ extension MountError: CustomStringConvertible {
                 Montaje: \(mountError.trimmingCharacters(in: .whitespacesAndNewlines))
                 Restauración a solo lectura: \(fallbackError.trimmingCharacters(in: .whitespacesAndNewlines))
                 """
-        case .dependenciesNotReady(let status):
-            return status.description
-        case .volumeDirty, .operationAlreadyInProgress:
+        case .moduleNotEnabled, .volumeDirty, .windowsHibernated, .operationAlreadyInProgress:
             return nil
         }
     }
@@ -66,7 +70,7 @@ extension MountError: CustomStringConvertible {
     /// `label: <first meaningful line of detail>`, or just `label` when the
     /// tool said nothing useful.
     ///
-    /// Only the first non-empty line is kept: `ntfs-3g` and `diskutil` both
+    /// Only the first non-empty line is kept: `fsck_fskit` and `diskutil` both
     /// lead with the actual error and follow it with generic advice ("Please
     /// see the FAQ…"), so the first line is the informative one and the rest
     /// is what would blow up a notification.

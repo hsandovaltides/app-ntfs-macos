@@ -38,7 +38,7 @@ struct VolumeRowView: View {
             }
             if isDirty {
                 Button("Reparar y reintentar", action: onFixAndRetry)
-                    .help("Limpia el flag de hibernación de Windows (ntfsfix) y vuelve a montar en escritura.")
+                    .help("Descarta lo que Windows dejó en caché (inicio rápido) y vuelve a montar en escritura.")
             }
             Button("Abrir") {
                 NSWorkspace.shared.open(URL(fileURLWithPath: volume.mountPath))

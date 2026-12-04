@@ -1,10 +1,10 @@
 name: CI
 
-# The app and helper targets only exist inside the generated Xcode project, so
-# nothing on a developer's machine type-checks them without Xcode installed —
-# and the release workflow was, until now, the first thing that ever compiled
-# them. A broken `AppNTFS/` or `AppNTFSHelper/` file therefore reached `main`
-# and failed during the release build, after the merge. This runs the same
+# The app and FSKit module targets only exist inside the generated Xcode
+# project, so nothing on a developer's machine type-checks them without Xcode
+# installed — and the release workflow was, until now, the first thing that
+# ever compiled them. A broken `AppNTFS/` file therefore reached `main` and
+# failed during the release build, after the merge. This runs the same
 # compile (and the package's tests) before the merge instead.
 on:
   pull_request:
@@ -24,14 +24,14 @@ jobs:
         uses: actions/checkout@v5
 
       # No Homebrew dependencies: AppNTFSKit's tests fake every process call
-      # and filesystem probe (see Tests/AppNTFSKitTests/Fakes.swift), so
-      # nothing here needs macFUSE or ntfs-3g to exist.
+      # and mount table (see Tests/AppNTFSKitTests/Fakes.swift), so nothing
+      # here needs the FSKit module or libntfs-3g.
       - name: Run tests
         working-directory: AppNTFSKit
         run: swift test
 
   app-build:
-    name: App + helper build
+    name: App + FSKit module build
     runs-on: macos-15
     steps:
       - name: Checkout
@@ -43,12 +43,15 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
 
-      # Deliberately without REQUIRE_EMBEDDED_NTFS3G and without installing the
-      # tap: Scripts/embed-ntfs-3g.sh degrades to a warning when the keg isn't
-      # there, which keeps this job to a plain compile. Whether the binaries
-      # actually made it into the bundle is the release workflow's "Verify
-      # ntfs-3g was embedded" step, on the artifact that ships.
-      #
+      # The FSKit module links libntfs-3g from this keg (see release.yml for
+      # why the macFUSE cask has to come along).
+      - name: Install libntfs-3g
+        run: |
+          brew install --cask macfuse
+          brew tap gromgit/homebrew-fuse
+          brew trust --formula gromgit/fuse/ntfs-3g-mac
+          brew install ntfs-3g-mac
+
       # CODE_SIGNING_ALLOWED=NO because the signing certificate lives in repo
       # secrets, which a pull request from a fork cannot read.
       - name: Build

@@ -14,6 +14,7 @@
 #include <ntfs-3g/dir.h>
 #include <ntfs-3g/inode.h>
 #include <ntfs-3g/layout.h>
+#include <ntfs-3g/logfile.h>
 #include <ntfs-3g/ntfstime.h>
 #include <ntfs-3g/unistr.h>
 #include <ntfs-3g/volume.h>
@@ -170,7 +171,7 @@ static struct ntfs_device_operations device_operations = {
     .ioctl = device_ioctl,
 };
 
-appntfs_volume *appntfs_mount(const appntfs_backend *backend, int read_only, int *error) {
+static appntfs_volume *mount_with_flags(const appntfs_backend *backend, ntfs_mount_flags flags, int *error) {
     struct device_state *state = calloc(1, sizeof(*state));
     appntfs_volume *volume = calloc(1, sizeof(*volume));
     if (state == NULL || volume == NULL) {
@@ -191,7 +192,7 @@ appntfs_volume *appntfs_mount(const appntfs_backend *backend, int read_only, int
         free(volume);
         return NULL;
     }
-    volume->ntfs = ntfs_device_mount(dev, read_only ? NTFS_MNT_RDONLY : 0);
+    volume->ntfs = ntfs_device_mount(dev, flags);
     if (volume->ntfs == NULL) {
         *error = errno ? errno : EIO;
         ntfs_device_free(dev);
@@ -203,7 +204,22 @@ appntfs_volume *appntfs_mount(const appntfs_backend *backend, int read_only, int
     // has to repeat.
     ntfs_create_lru_caches(volume->ntfs);
     volume->device = state;
+    // Counted once, as ntfs-3g's ntfs_open() does: the count scans all of
+    // $Bitmap (~30 MB on 1 TB), and libntfs-3g keeps free_clusters current as
+    // it allocates and frees. Recounting per statfs cost seconds per operation.
+    if (ntfs_volume_get_free_space(volume->ntfs) != 0) {
+        *error = errno ? errno : EIO;
+        appntfs_unmount(volume);
+        return NULL;
+    }
     return volume;
+}
+
+appntfs_volume *appntfs_mount(const appntfs_backend *backend, int read_only, int *error) {
+    // RECOVER: a volume unplugged without ejecting has a dirty $LogFile,
+    // which a read-write mount resets — ntfs-3g's default. Hibernated
+    // Windows and fast-startup caches are still refused (EPERM).
+    return mount_with_flags(backend, read_only ? NTFS_MNT_RDONLY : NTFS_MNT_RECOVER, error);
 }
 
 int appntfs_unmount(appntfs_volume *volume) {
@@ -221,7 +237,6 @@ const char *appntfs_label(appntfs_volume *volume) {
 void appntfs_space(appntfs_volume *volume, uint64_t *cluster_size,
                    uint64_t *total_clusters, uint64_t *free_clusters) {
     ntfs_volume *vol = volume->ntfs;
-    ntfs_volume_get_free_space(vol);
     *cluster_size = vol->cluster_size;
     *total_clusters = (uint64_t)vol->nr_clusters;
     *free_clusters = vol->free_clusters > 0 ? (uint64_t)vol->free_clusters : 0;
@@ -747,4 +762,227 @@ int appntfs_rename(appntfs_volume *volume, uint64_t from_directory, const char *
         }
     }
     return move_name(volume, inode, from_directory, from_name, to_directory, to_name);
+}
+
+// MARK: - Extended attributes
+
+// Each one is a named $DATA stream of the same name, as ntfs-3g stores them
+// on macOS (auto_xattr), so drives written by either read the same — and
+// nothing lands in ._ files Windows would show.
+
+typedef struct {
+    ntfs_inode *ni;
+    ntfschar *uname;
+    int length;
+} xattr_target;
+
+/// Opens the inode and converts the name. 0, or an errno with nothing open.
+static int open_xattr(appntfs_volume *volume, uint64_t inode, const char *name, xattr_target *target) {
+    target->length = to_ntfs_name(name, &target->uname);
+    if (target->length < 0) {
+        return -target->length;
+    }
+    target->ni = ntfs_inode_open(volume->ntfs, inode);
+    if (target->ni == NULL) {
+        int error = errno_or(EIO);
+        free(target->uname);
+        return error;
+    }
+    return 0;
+}
+
+/// Closes what open_xattr opened; a failure writing the MFT record back
+/// replaces a success.
+static int close_xattr(xattr_target *target, int error) {
+    free(target->uname);
+    if (ntfs_inode_close(target->ni) && !error) {
+        error = errno_or(EIO);
+    }
+    return error;
+}
+
+int64_t appntfs_xattr_get(appntfs_volume *volume, uint64_t inode, const char *name, void *buffer, uint64_t size) {
+    xattr_target target;
+    int error = open_xattr(volume, inode, name, &target);
+    if (error) {
+        return -error;
+    }
+    int64_t result;
+    ntfs_attr *na = ntfs_attr_open(target.ni, AT_DATA, target.uname, (u32)target.length);
+    if (na == NULL) {
+        result = -(errno == ENOENT ? ENOATTR : errno_or(EIO));
+    } else if (buffer == NULL) {
+        result = na->data_size;
+    } else if ((uint64_t)na->data_size > size) {
+        result = -ERANGE;
+    } else {
+        result = 0;
+        while (result < na->data_size) {
+            s64 done = ntfs_attr_pread(na, result, na->data_size - result, (uint8_t *)buffer + result);
+            if (done <= 0) {
+                result = -(done < 0 ? errno_or(EIO) : EIO);
+                break;
+            }
+            result += done;
+        }
+    }
+    if (na) {
+        ntfs_attr_close(na);
+    }
+    int closed = close_xattr(&target, 0);
+    return result < 0 ? result : closed ? -closed : result;
+}
+
+int appntfs_xattr_set(appntfs_volume *volume, uint64_t inode, const char *name, const void *value,
+                      uint64_t length, int policy) {
+    xattr_target target;
+    int error = open_xattr(volume, inode, name, &target);
+    if (error) {
+        return error;
+    }
+    int exists = ntfs_attr_exist(target.ni, AT_DATA, target.uname, (u32)target.length);
+    if (exists && policy == APPNTFS_XATTR_CREATE) {
+        error = EEXIST;
+    } else if (!exists && policy == APPNTFS_XATTR_REPLACE) {
+        error = ENOATTR;
+    } else if (!exists && ntfs_attr_add(target.ni, AT_DATA, target.uname, (u8)target.length, NULL, 0)) {
+        error = errno_or(EIO);
+    }
+    if (!error) {
+        ntfs_attr *na = ntfs_attr_open(target.ni, AT_DATA, target.uname, (u32)target.length);
+        if (na == NULL) {
+            error = errno_or(EIO);
+        } else {
+            if (ntfs_attr_truncate(na, (s64)length)) {
+                error = errno_or(EIO);
+            }
+            for (uint64_t done = 0; !error && done < length;) {
+                s64 wrote = ntfs_attr_pwrite(na, (s64)done, (s64)(length - done), (const uint8_t *)value + done);
+                if (wrote <= 0) {
+                    error = wrote < 0 ? errno_or(EIO) : EIO;
+                }
+                done += wrote > 0 ? (uint64_t)wrote : 0;
+            }
+            ntfs_attr_close(na);
+        }
+    }
+    if (!error) {
+        ntfs_inode_update_times(target.ni, NTFS_UPDATE_CTIME);
+    }
+    return close_xattr(&target, error);
+}
+
+int appntfs_xattr_remove(appntfs_volume *volume, uint64_t inode, const char *name) {
+    xattr_target target;
+    int error = open_xattr(volume, inode, name, &target);
+    if (error) {
+        return error;
+    }
+    if (!ntfs_attr_exist(target.ni, AT_DATA, target.uname, (u32)target.length)) {
+        error = ENOATTR;
+    } else if (ntfs_attr_remove(target.ni, AT_DATA, target.uname, (u32)target.length)) {
+        error = errno_or(EIO);
+    } else {
+        ntfs_inode_update_times(target.ni, NTFS_UPDATE_CTIME);
+    }
+    return close_xattr(&target, error);
+}
+
+int appntfs_xattr_list(appntfs_volume *volume, uint64_t inode, void *context, appntfs_xattr_callback callback) {
+    ntfs_inode *ni = ntfs_inode_open(volume->ntfs, inode);
+    if (ni == NULL) {
+        return errno_or(EIO);
+    }
+    ntfs_attr_search_ctx *ctx = ntfs_attr_get_search_ctx(ni, NULL);
+    if (ctx == NULL) {
+        int error = errno_or(ENOMEM);
+        ntfs_inode_close(ni);
+        return error;
+    }
+    int error = 0;
+    while (!ntfs_attr_lookup(AT_DATA, NULL, 0, CASE_SENSITIVE, 0, NULL, 0, ctx)) {
+        ATTR_RECORD *record = ctx->attr;
+        if (record->name_length == 0) {
+            continue;  // the file's contents
+        }
+        char *name = NULL;
+        if (ntfs_ucstombs((ntfschar *)((u8 *)record + le16_to_cpu(record->name_offset)),
+                          record->name_length, &name, 0) < 0) {
+            error = errno_or(EILSEQ);
+            break;
+        }
+        callback(context, name);
+        free(name);
+    }
+    if (!error && errno != ENOENT) {
+        error = errno_or(EIO);
+    }
+    ntfs_attr_put_search_ctx(ctx);
+    if (ntfs_inode_close(ni) && !error) {
+        error = errno_or(EIO);
+    }
+    return error;
+}
+
+// MARK: - Checking
+
+/// EPERM when $LogFile says Windows kept metadata cached (fast startup, or a
+/// hibernated system), 0 otherwise — including a merely dirty log, which a
+/// read-write mount resets. The rules of ntfs_device_mount's own check, read
+/// without writing.
+static int check_logfile(ntfs_volume *vol) {
+    ntfs_inode *ni = ntfs_inode_open(vol, FILE_LogFile);
+    if (ni == NULL) {
+        return errno_or(EIO);
+    }
+    ntfs_attr *na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+    if (na == NULL) {
+        int error = errno_or(EIO);
+        ntfs_inode_close(ni);
+        return error;
+    }
+    RESTART_PAGE_HEADER *restart = NULL;
+    ntfs_check_logfile(na, &restart);
+    int error = restart && restart->major_ver == const_cpu_to_le16(2) && restart->minor_ver == const_cpu_to_le16(0)
+        ? EPERM : 0;
+    free(restart);
+    ntfs_attr_close(na);
+    ntfs_inode_close(ni);
+    return error;
+}
+
+int appntfs_check(const appntfs_backend *backend) {
+    int error = 0;
+    appntfs_volume *volume = appntfs_mount(backend, 1, &error);
+    if (volume == NULL) {
+        return error;
+    }
+    if (ntfs_volume_check_hiberfile(volume->ntfs, 0) < 0) {
+        error = errno == EPERM ? EPERM : errno_or(EIO);
+    } else {
+        error = check_logfile(volume->ntfs);
+    }
+    int unmount = appntfs_unmount(volume);
+    return error ? error : unmount;
+}
+
+int appntfs_repair(const appntfs_backend *backend) {
+    int error = appntfs_check(backend);
+    if (error != EPERM) {
+        return error;  // nothing to repair, or unreadable
+    }
+    // FORENSIC: read-write, without the checks that refuse this volume.
+    error = 0;
+    appntfs_volume *volume = mount_with_flags(backend, NTFS_MNT_FORENSIC, &error);
+    if (volume == NULL) {
+        return error;
+    }
+    if (ntfs_volume_check_hiberfile(volume->ntfs, 0) < 0) {
+        error = EPERM;  // hibernated: resuming would undo any change
+    } else if (ntfs_logfile_reset(volume->ntfs)
+               || ntfs_volume_write_flags(volume->ntfs, volume->ntfs->flags & ~VOLUME_IS_DIRTY)) {
+        error = errno_or(EIO);
+    }
+    int unmount = appntfs_unmount(volume);
+    return error ? error : unmount;
 }

@@ -27,6 +27,32 @@ typedef struct appntfs_volume appntfs_volume;
 /// The root directory's MFT record number.
 #define APPNTFS_ROOT_INODE 5
 
+/// Extended attributes, stored as named $DATA streams of the same name.
+enum { APPNTFS_XATTR_ALWAYS = 0, APPNTFS_XATTR_CREATE = 1, APPNTFS_XATTR_REPLACE = 2 };
+typedef void (*appntfs_xattr_callback)(void *context, const char *name);
+/// The value's length, or -errno (ENOATTR when absent, ERANGE when `size`
+/// is too small). With a NULL `buffer`, only the length.
+int64_t appntfs_xattr_get(appntfs_volume *volume, uint64_t inode, const char *name, void *buffer, uint64_t size);
+/// `policy` is an APPNTFS_XATTR_* value: EEXIST / ENOATTR when it isn't met.
+int appntfs_xattr_set(appntfs_volume *volume, uint64_t inode, const char *name, const void *value,
+                      uint64_t length, int policy);
+/// ENOATTR when absent.
+int appntfs_xattr_remove(appntfs_volume *volume, uint64_t inode, const char *name);
+/// Names come back decomposed (NFD), like file names; any form is accepted.
+int appntfs_xattr_list(appntfs_volume *volume, uint64_t inode, void *context, appntfs_xattr_callback callback);
+
+/// Whether a read-write mount would be accepted, read without writing (the
+/// FSKit module's fsck). 0 when it would; EPERM when Windows is hibernated or
+/// kept the volume's metadata cached (fast startup) — only Windows, or
+/// ntfsfix, can release it; another errno when the volume can't be read.
+int appntfs_check(const appntfs_backend *backend);
+
+/// fsck -y: when the check fails with EPERM because Windows kept the
+/// volume cached (fast startup), resets $LogFile and clears the dirty flag,
+/// as `ntfsfix -d` does — Windows' cached changes are lost. Still EPERM for a
+/// hibernated Windows, which only shutting it down releases.
+int appntfs_repair(const appntfs_backend *backend);
+
 /// `NULL` on failure with `*error` set. The backend is copied; its context
 /// must outlive the volume.
 appntfs_volume *appntfs_mount(const appntfs_backend *backend, int read_only, int *error);

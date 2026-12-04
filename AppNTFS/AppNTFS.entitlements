@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <!-- Must stay disabled: the app shells out to diskutil and ntfs-3g, which
+    <!-- Must stay disabled: the app shells out to diskutil and fsck_fskit, which
          App Sandbox exceptions don't realistically allow. -->
     <key>com.apple.security.app-sandbox</key>
     <false/>

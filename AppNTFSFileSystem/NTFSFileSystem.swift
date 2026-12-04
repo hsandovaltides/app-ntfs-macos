@@ -4,7 +4,11 @@ import os
 let log = Logger(subsystem: "com.appntfs.app.fsmodule", category: "fskit")
 
 /// Entry point FSKit talks to: recognises NTFS partitions and hands out volumes.
-final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
+final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
+                            FSManageableResourceMaintenanceOperations {
+    /// The device FSKit loaded. `startCheck` is handed no resource of its own.
+    private var device: BlockDevice?
+
     func probeResource(resource: FSResource, replyHandler: @escaping (FSProbeResult?, (any Error)?) -> Void) {
         guard let resource = resource as? FSBlockDeviceResource,
               let serial = try? BootSector.serialNumber(of: resource) else {
@@ -27,13 +31,51 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
             replyHandler(nil, fs_errorForPOSIXError(EINVAL))
             return
         }
+        let device = BlockDevice(resource)
+        self.device = device
         containerStatus = .ready
-        replyHandler(NTFSVolume(device: BlockDevice(resource), serial: serial), nil)
+        replyHandler(NTFSVolume(device: device, serial: serial), nil)
     }
 
     func unloadResource(resource: FSResource, options: FSTaskOptions,
                         replyHandler: @escaping ((any Error)?) -> Void) {
+        device = nil
         replyHandler(nil)
+    }
+
+    // MARK: - Maintenance
+
+    /// fsck. DiskArbitration mounts a third-party module automatically only
+    /// after this succeeds, running it with `-q`; that, `-n` and `-p` answer
+    /// without writing whether a read-write mount would be accepted. `-y`
+    /// (the app's "Reparar", or Disk Utility's First Aid) also releases a
+    /// fast-startup cache, as `ntfsfix -d` did. A hibernated Windows fails
+    /// either way: only shutting it down releases the volume.
+    func startCheck(task: FSTask, options: FSTaskOptions) throws -> Progress {
+        let repair = options.taskOptions.contains("-y")
+        log.info("check \(options.taskOptions.joined(separator: " "), privacy: .public)")
+        guard let device else { throw fs_errorForPOSIXError(ENODEV) }
+        let progress = Progress(totalUnitCount: 1)
+        // shortcut: no cancellation handler — the check is a read-only mount
+        // that takes well under a second; add one if it ever does real work.
+        nonisolated(unsafe) let report = (task, progress)
+        DispatchQueue.global().async {
+            var backend = device.makeBackend()
+            let result = repair ? appntfs_repair(&backend) : appntfs_check(&backend)
+            if result == EPERM {
+                report.0.logMessage(repair
+                    ? "Windows is hibernated. Start it and shut it down fully, then connect the drive again."
+                    : "Windows is hibernated or kept this volume cached (fast startup). Repair it, or shut Windows down fully.")
+            }
+            report.1.completedUnitCount = 1
+            report.0.didComplete(error: result == 0 ? nil : fs_errorForPOSIXError(result))
+        }
+        return progress
+    }
+
+    /// Formatting NTFS is out of scope.
+    func startFormat(task: FSTask, options: FSTaskOptions) throws -> Progress {
+        throw fs_errorForPOSIXError(ENOTSUP)
     }
 }
 

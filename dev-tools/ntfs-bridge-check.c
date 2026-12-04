@@ -5,6 +5,8 @@
 //   ntfs-bridge-check <image> list [dir]        read-only from here…
 //   ntfs-bridge-check <image> cat <path>
 //   ntfs-bridge-check <image> stat <path>        size, mtime, hidden
+//   ntfs-bridge-check <image> check              fsck: would a read-write mount be accepted?
+//   ntfs-bridge-check <image> repair             fsck -y: release a fast-startup cache
 //   ntfs-bridge-check <image> put <path> <file>   …read-write from here
 //   ntfs-bridge-check <image> mkdir <path>
 //   ntfs-bridge-check <image> rm <path>
@@ -13,6 +15,11 @@
 //   ntfs-bridge-check <image> truncate <path> <size>
 //   ntfs-bridge-check <image> touch <path> <epoch-seconds>
 //   ntfs-bridge-check <image> hide <path>
+//   ntfs-bridge-check <image> xattr-set <path> <name> <value> [create|replace]
+//   ntfs-bridge-check <image> xattr-get <path> <name>      value to stdout
+//   ntfs-bridge-check <image> xattr-rm <path> <name>
+//   ntfs-bridge-check <image> xattr-list <path>            one name per line
+//   ntfs-bridge-check <image> bench <megabytes> <chunk-bytes>   write then read a new file, timed
 //
 // Paths are relative to the root, components separated by "/".
 #include <errno.h>
@@ -21,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../AppNTFSFileSystem/NTFSBridge.h"
@@ -37,6 +45,11 @@ static int file_read(void *context, void *buffer, uint64_t offset, uint64_t leng
 static int file_write(void *context, const void *buffer, uint64_t offset, uint64_t length) {
     if (offset % BLOCK || length % BLOCK) return EINVAL;
     return pwrite(*(int *)context, buffer, length, (off_t)offset) == (ssize_t)length ? 0 : EIO;
+}
+
+static void print_xattr(void *context, const char *name) {
+    (void)context;
+    printf("%s\n", name);
 }
 
 static int print_entry(void *context, const char *name, uint64_t inode, int is_directory) {
@@ -110,6 +123,12 @@ int main(int argc, char **argv) {
         return 1;
     }
     appntfs_backend backend = { &fd, BLOCK, (uint64_t)info.st_size / BLOCK * BLOCK, file_read, file_write };
+    if (!strcmp(command, "check") || !strcmp(command, "repair")) {
+        int result = command[0] == 'c' ? appntfs_check(&backend) : appntfs_repair(&backend);
+        printf("%s\n", result ? strerror(result) : "clean");
+        close(fd);
+        return result ? 1 : 0;
+    }
     int error = 0;
     appntfs_volume *volume = appntfs_mount(&backend, read_only, &error);
     if (volume == NULL) {
@@ -177,6 +196,51 @@ int main(int argc, char **argv) {
         struct timespec time = { (time_t)strtoll(b, NULL, 10), 0 };
         status = resolve(volume, a, &inode);
         if (!status) status = appntfs_set_times(volume, inode, NULL, &time, NULL, NULL);
+    } else if (!strcmp(command, "bench") && b) {
+        const uint64_t total = strtoull(a, NULL, 10) << 20, chunk = strtoull(b, NULL, 10);
+        uint8_t *buffer = malloc(chunk);
+        arc4random_buf(buffer, chunk);
+        status = appntfs_create(volume, APPNTFS_ROOT_INODE, "bench.bin", 0, &inode);
+        struct timespec start, end;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        for (uint64_t offset = 0; !status && offset < total; offset += chunk) {
+            if (appntfs_write(volume, inode, offset, chunk, buffer) != (int64_t)chunk) status = EIO;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        double seconds = (end.tv_sec - start.tv_sec) + (end.tv_nsec - start.tv_nsec) / 1e9;
+        if (!status) printf("write\t%llu\t%.1f MB/s\n", (unsigned long long)chunk, (total >> 20) / seconds);
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        for (uint64_t offset = 0; !status && offset < total; offset += chunk) {
+            if (appntfs_read(volume, inode, offset, chunk, buffer) != (int64_t)chunk) status = EIO;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        seconds = (end.tv_sec - start.tv_sec) + (end.tv_nsec - start.tv_nsec) / 1e9;
+        if (!status) printf("read\t%llu\t%.1f MB/s\n", (unsigned long long)chunk, (total >> 20) / seconds);
+        free(buffer);
+    } else if (!strcmp(command, "xattr-set") && b && argc > 5) {
+        const char *policy = argc > 6 ? argv[6] : "";
+        status = resolve(volume, a, &inode);
+        if (!status) status = appntfs_xattr_set(volume, inode, b, argv[5], strlen(argv[5]),
+                                                !strcmp(policy, "create") ? APPNTFS_XATTR_CREATE
+                                                : !strcmp(policy, "replace") ? APPNTFS_XATTR_REPLACE
+                                                : APPNTFS_XATTR_ALWAYS);
+    } else if (!strcmp(command, "xattr-get") && b) {
+        status = resolve(volume, a, &inode);
+        int64_t length = status ? 0 : appntfs_xattr_get(volume, inode, b, NULL, 0);
+        if (length < 0) status = (int)-length;
+        char *value = status ? NULL : malloc((size_t)length + 1);
+        if (value) {
+            length = appntfs_xattr_get(volume, inode, b, value, (uint64_t)length);
+            if (length < 0) status = (int)-length;
+            else fwrite(value, 1, (size_t)length, stdout);
+            free(value);
+        }
+    } else if (!strcmp(command, "xattr-rm") && b) {
+        status = resolve(volume, a, &inode);
+        if (!status) status = appntfs_xattr_remove(volume, inode, b);
+    } else if (!strcmp(command, "xattr-list") && a) {
+        status = resolve(volume, a, &inode);
+        if (!status) status = appntfs_xattr_list(volume, inode, NULL, print_xattr);
     } else if (!strcmp(command, "hide") && a) {
         status = resolve(volume, a, &inode);
         if (!status) status = appntfs_set_hidden(volume, inode, 1);

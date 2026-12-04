@@ -157,6 +157,59 @@ ntfscat_ "/after-full.bin" | cmp -s "$WORK/new.bin" - || fail "write after freei
 consistent "write after disk full"
 echo "ok  disk full"
 
+# The FSKit module's fsck: clean here; refused once Windows is hibernated,
+# which read-write mounts must refuse too while reading still works.
+[ "$("$B" "$IMAGE" check)" = clean ] || fail "check on a clean volume"
+{ printf 'hibr'; head -c 8188 /dev/zero; } > "$WORK/hiberfil.sys"
+"$PREFIX/sbin/ntfscp" -q -f "$IMAGE" "$WORK/hiberfil.sys" /hiberfil.sys
+"$B" "$IMAGE" check > "$WORK/check-result" && fail "check passed on a hibernated volume"
+grep -q "not permitted" "$WORK/check-result" || { cat "$WORK/check-result"; fail "hibernation reported as something else"; }
+"$B" "$IMAGE" mkdir "while-hibernated" 2>/dev/null && fail "read-write mount accepted while hibernated"
+"$B" "$IMAGE" repair > /dev/null && fail "repair of a hibernated volume"
+"$B" "$IMAGE" cat "after-full.bin" | cmp -s "$WORK/new.bin" - || fail "reading a hibernated volume"
+# Resuming, Windows wipes the signature; no NTFS tool may write here meanwhile,
+# so it is wiped in the image directly (the only "hibr" followed by zeros).
+python3 - "$IMAGE" <<'PY'
+import mmap, sys
+with open(sys.argv[1], "r+b") as f, mmap.mmap(f.fileno(), 0) as image:
+    at = image.find(b"hibr" + bytes(64))
+    assert at >= 0 and image.find(b"hibr" + bytes(64), at + 1) < 0
+    image[at:at + 4] = bytes(4)
+PY
+[ "$("$B" "$IMAGE" check)" = clean ] || fail "check after Windows resumed"
+"$B" "$IMAGE" mkdir "after-hibernation" || fail "read-write mount after Windows resumed"
+echo "ok  check (fsck): clean, hibernated"
+
+# Fast startup: Windows left its metadata cached in a version 2.0 $LogFile.
+# The read-write mount refuses it, as before; repair (fsck -y) releases it.
+LOG_LCN=$("$PREFIX/bin/ntfsinfo" -v -i 2 "$IMAGE" 2>/dev/null | awk '/Runlist:/ {getline; print $2; exit}')
+LOG_SIZE=$("$PREFIX/bin/ntfsinfo" -v -i 2 "$IMAGE" 2>/dev/null | awk '/Data Size:/ {print $3; exit}')
+CLUSTER=$("$PREFIX/bin/ntfsinfo" -m "$IMAGE" 2>/dev/null | awk '/Cluster Size:/ {print $3; exit}')
+python3 -I "$ROOT/dev-tools/make-fast-startup-logfile.py" "$IMAGE" $((LOG_LCN * CLUSTER)) "$LOG_SIZE"
+[ "$("$B" "$IMAGE" check)" = "Operation not permitted" ] || fail "fast startup not detected"
+"$B" "$IMAGE" mkdir "while-cached" 2>/dev/null && fail "read-write mount accepted with a fast-startup cache"
+[ "$("$B" "$IMAGE" repair)" = clean ] || fail "repair of a fast-startup cache"
+[ "$("$B" "$IMAGE" check)" = clean ] || fail "check after repair"
+"$B" "$IMAGE" cat "after-full.bin" | cmp -s "$WORK/new.bin" - || fail "data after repair"
+consistent || fail "inconsistent after repair"
+echo "ok  repair (fsck -y): fast startup released"
+
+# Extended attributes are named streams, as ntfs-3g writes them on macOS.
+"$B" "$IMAGE" put "xattrs.txt" "$WORK/new.bin" || fail "xattr file"
+"$B" "$IMAGE" xattr-set "xattrs.txt" com.apple.FinderInfo uno || fail "xattr set"
+"$B" "$IMAGE" xattr-set "xattrs.txt" "etiqueta ñ" dos create || fail "xattr create"
+"$B" "$IMAGE" xattr-set "xattrs.txt" "etiqueta ñ" tres create 2>/dev/null && fail "xattr create over an existing one"
+"$B" "$IMAGE" xattr-set "xattrs.txt" ausente x replace 2>/dev/null && fail "xattr replace of a missing one"
+# Listed names come back decomposed (NFD), as file names do.
+[ "$("$B" "$IMAGE" xattr-list "xattrs.txt" | sort | tr '\n' '|')" = "com.apple.FinderInfo|$(printf 'etiqueta n\xcc\x83')|" ] || fail "xattr list"
+[ "$("$PREFIX/bin/ntfscat" -f -a 0x80 -n com.apple.FinderInfo "$IMAGE" xattrs.txt)" = uno ] || fail "xattr as an ntfs-3g named stream"
+"$B" "$IMAGE" cat "xattrs.txt" | cmp -s "$WORK/new.bin" - || fail "contents changed by xattrs"
+"$B" "$IMAGE" xattr-rm "xattrs.txt" com.apple.FinderInfo || fail "xattr remove"
+"$B" "$IMAGE" xattr-get "xattrs.txt" com.apple.FinderInfo 2>/dev/null && fail "removed xattr still there"
+[ "$("$B" "$IMAGE" xattr-get "xattrs.txt" "etiqueta ñ")" = dos ] || fail "xattr get"
+consistent || fail "inconsistent after xattrs"
+echo "ok  extended attributes (named streams)"
+
 # ---- Random operations against a mirror -----------------------------------
 # FUZZ_OPERATIONS=20000 dev-tools/check-ntfs-bridge.sh for a longer run.
 clang -Wall -Werror -o "$WORK/fuzz" -I"$PREFIX/include" -L"$PREFIX/lib" -lntfs-3g \

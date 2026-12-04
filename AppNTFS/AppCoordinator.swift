@@ -54,7 +54,6 @@ private func handleNotificationPosted(_ error: Error?) {
 @Observable
 final class AppCoordinator {
     private(set) var volumes: [NTFSVolume] = []
-    private(set) var dependencyStatus: DependencyStatus?
     var autoRemountEnabled = true {
         didSet { UserDefaults.standard.set(autoRemountEnabled, forKey: PreferencesKey.autoRemountEnabled) }
     }
@@ -73,12 +72,7 @@ final class AppCoordinator {
     private let notificationDelegate = MountNotificationDelegate()
 
     private let diskWatcher = DiskWatcher()
-    // PrivilegedHelperMounter is stateless (a fresh XPC connection is opened
-    // per call regardless), so two separate instances here cost nothing —
-    // keeps both properties as plain `let`, which @Observable's macro
-    // expansion requires (no `lazy` on its computed accessors).
-    private let mountManager = MountManager(privilegedMounter: PrivilegedHelperMounter())
-    private let dependencyChecker = DependencyChecker(fullDiskAccessProbe: PrivilegedHelperMounter())
+    private let mountManager = MountManager()
     private let updateChecker = UpdateChecker()
     private var watchTask: Task<Void, Never>?
     private var wakeObserver: NSObjectProtocol?
@@ -94,7 +88,7 @@ final class AppCoordinator {
     /// the one the user actually has while the app is running — what is
     /// happening to my drives right now — without opening the menu.
     var statusSymbolName: String {
-        guard let dependencyStatus, dependencyStatus.isReady else {
+        if volumes.contains(where: { $0.mountState == .error(.moduleNotEnabled) }) {
             return "externaldrive.trianglebadge.exclamationmark"
         }
         if volumes.contains(where: { $0.mountState == .mounting }) {
@@ -116,8 +110,6 @@ final class AppCoordinator {
             options: [.alert, .sound],
             completionHandler: handleNotificationAuthorization
         )
-        installHelperIfNeeded()
-        Task { await recheckDependencies() }
         diskWatcher.start()
         watchTask = Task { [weak self] in
             guard let self else { return }
@@ -129,7 +121,7 @@ final class AppCoordinator {
         checkForUpdates(userInitiated: false)
     }
 
-    /// DiskArbitration is silent about what sleep does to a FUSE mount, so the
+    /// DiskArbitration is silent about what sleep does to a mount, so the
     /// wake notification is the only hook there is — see
     /// `MountManager.revalidateReadWriteMount`.
     private func observeWake() {
@@ -201,7 +193,7 @@ final class AppCoordinator {
 
     /// Real cancellation, not just "stop listening": `ProcessRunner` installs a
     /// cancellation handler that SIGTERMs whatever child is running, so a
-    /// `ntfs-3g` grinding away on a bad drive actually stops. The read-only
+    /// `fsck_fskit` grinding away on a bad drive actually stops. The read-only
     /// fallback inside `MountManager` is shielded from it and still runs, so
     /// the volume is left mounted read-only rather than not mounted at all —
     /// which is why the row goes back to `.readOnly` here.
@@ -281,76 +273,12 @@ final class AppCoordinator {
         volumes[index].mountState = volume.mountState == .mounting ? .readOnly : volume.mountState
     }
 
-    func recheckDependencies() async {
-        let wasReady = dependencyStatus?.isReady ?? false
-        dependencyStatus = await dependencyChecker.checkAll()
-        if dependencyStatus?.fskitBackendAvailable == true {
-            await registerFSKitExtensions()
+    /// After the user switches the extension on: retry the volumes that failed
+    /// for exactly that reason, so they don't have to replug each drive.
+    func retryPendingVolumes() {
+        for volume in volumes where volume.mountState == .error(.moduleNotEnabled) && !isIgnored(volume) {
+            retryMount(volume)
         }
-
-        // When dependencies just went from missing to ready, drive the
-        // volumes that failed for exactly that reason — otherwise the user
-        // would have to physically replug each drive after installing
-        // macFUSE / approving the helper.
-        guard !wasReady, dependencyStatus?.isReady == true, autoRemountEnabled else { return }
-        for volume in volumes where Self.failedForMissingDependencies(volume) && !isIgnored(volume) {
-            await startOperation(on: volume, replacingAnyCurrent: false) { manager in
-                await manager.attemptRemount(volume)
-            }.value
-        }
-    }
-
-    // MARK: - macFUSE
-
-    /// Drives the "Instalar/Actualizar macFUSE" button's spinner, and stops a
-    /// second click from starting a second `installer` run.
-    private(set) var macFUSEInstallInProgress = false
-
-    /// One click replaces `brew install --cask macfuse` and the manual upgrade
-    /// when macFUSE predates the running macOS: the helper downloads, verifies
-    /// and installs the official package as root.
-    func installMacFUSE() {
-        guard !macFUSEInstallInProgress else { return }
-        macFUSEInstallInProgress = true
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                let version = try await PrivilegedHelperMounter().installMacFUSE()
-                logger.info("Installed macFUSE \(version)")
-                notify(title: "macFUSE \(version)", body: "Instalado. Reintentando los discos pendientes…")
-            } catch {
-                logger.error("macFUSE install failed: \(error)")
-                notify(title: "macFUSE", body: "\(error)")
-            }
-            macFUSEInstallInProgress = false
-            await recheckDependencies()
-            for volume in volumes where !isIgnored(volume) {
-                guard case .error(let error) = volume.mountState, error.isMacFUSETooOld else { continue }
-                retryMount(volume)
-            }
-        }
-    }
-
-    /// macFUSE often leaves its FSKit extension out of PluginKit, so it never
-    /// shows up in System Settings to be switched on. Re-adding is a no-op when
-    /// already registered and needs no root — but it must run as the user,
-    /// whose PluginKit database it is, hence here and not in the helper.
-    private func registerFSKitExtensions() async {
-        do {
-            let result = try await ProcessRunner().run(
-                executable: "/bin/sh", arguments: ["-c", FuseBackendAvailability.registrationCommand]
-            )
-            if !result.succeeded {
-                logger.warning("Registering macFUSE's FSKit extensions failed: \(result.standardError)")
-            }
-        } catch {
-            logger.warning("Registering macFUSE's FSKit extensions failed: \(error)")
-        }
-    }
-
-    private static func failedForMissingDependencies(_ volume: NTFSVolume) -> Bool {
-        if case .error(.dependenciesNotReady) = volume.mountState { return true }
-        return false
     }
 
     func retryMount(_ volume: NTFSVolume) {
@@ -379,9 +307,7 @@ final class AppCoordinator {
             guard let self else { return }
             let runner = ProcessRunner()
 
-            // Unmount first: `diskutil eject` alone can leave an ntfs-3g /
-            // FUSE mount behind. Force-unmount the mountpoint, then eject the
-            // whole device.
+            // Force-unmount the mountpoint, then eject the whole device.
             do {
                 let unmount = try await runner.run(
                     executable: "/usr/sbin/diskutil",
@@ -427,21 +353,6 @@ final class AppCoordinator {
                 ? "No se pudo expulsar el disco."
                 : "No se pudo expulsar el disco: \(firstLine)"
         )
-    }
-
-    /// Registers the privileged LaunchDaemon that performs the actual NTFS
-    /// mount as root (ntfs-3g refuses to mount as a regular user — see
-    /// PrivilegedHelperMounter). A no-op once already registered; if it needs
-    /// approval, `register()` still returns normally and the pending state
-    /// shows up via DependencyChecker/DependencyWarningView instead of here.
-    func installHelperIfNeeded() {
-        let service = SMAppService.daemon(plistName: helperLaunchDaemonPlistName)
-        guard service.status == .notRegistered || service.status == .notFound else { return }
-        do {
-            try service.register()
-        } catch {
-            logger.error("Could not register the privileged helper: \(error)")
-        }
     }
 
     /// A stored snapshot, not a computed read of `SMAppService.mainApp.status`
@@ -515,8 +426,8 @@ final class AppCoordinator {
         case .appeared(let volume):
             upsert(volume)
             guard autoRemountEnabled, !isIgnored(volume) else { return }
-            // `.appeared` always runs an attempt (never returns nil), so
-            // showing "Montando…" here can't get stuck.
+            // `handle` returns nil while DiskArbitration is still mounting it;
+            // `startOperation` then puts the row back, so "Montando…" can't stick.
             await startOperation(on: volume, replacingAnyCurrent: false) { manager in
                 await manager.handle(event)
             }.value
@@ -587,15 +498,14 @@ final class AppCoordinator {
         upsert(updated)
     }
 
-    /// Skips `.dependenciesNotReady` (already surfaced persistently via the
-    /// "Dependencias faltantes" banner — repeating it per volume would just
-    /// be noise) and `.operationAlreadyInProgress` (an internal dedup
-    /// signal, not something the user did anything about).
+    /// Skips `.moduleNotEnabled` (the menu shows a standing banner for it, and
+    /// one per volume would be noise) and `.operationAlreadyInProgress` (an
+    /// internal dedup signal, not something the user did anything about).
     private static func isNotifiable(_ error: MountError) -> Bool {
         switch error {
-        case .dependenciesNotReady, .operationAlreadyInProgress:
+        case .moduleNotEnabled, .operationAlreadyInProgress:
             return false
-        case .volumeDirty, .unmountFailed, .mountFailed, .mountFailedAndFallbackFailed:
+        case .volumeDirty, .windowsHibernated, .unmountFailed, .mountFailed, .mountFailedAndFallbackFailed:
             return true
         }
     }

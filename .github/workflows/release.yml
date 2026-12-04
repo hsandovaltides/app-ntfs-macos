@@ -41,17 +41,15 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      # Build-time only: Scripts/embed-ntfs-3g.sh copies these binaries out of
-      # the keg and into the app bundle, so the published app carries its own
-      # copy and users never install this tap. The runner image doesn't have
-      # it, and without this step the embed script takes its fallback branch
-      # and the release ships without them.
-      - name: Install ntfs-3g (embedded into the app at build time)
+      # Build-time only: the FSKit module links libntfs-3g from this keg, and
+      # Scripts/embed-ntfs-3g.sh copies the library into the app bundle, so
+      # users never install this tap.
+      - name: Install libntfs-3g (embedded into the app at build time)
         run: |
           # The formula carries a fatal `MacfuseRequirement` that checks for
-          # /usr/local/include/fuse.h, so the cask has to be installed even
-          # though the runner never mounts anything. Nothing is loaded here —
-          # only the headers matter — so no kext approval is involved.
+          # /usr/local/include/fuse.h, so the cask has to be installed on the
+          # runner even though AppNTFS no longer uses macFUSE. Nothing is
+          # loaded — only the headers matter — so no kext approval is involved.
           brew install --cask macfuse
           brew tap gromgit/homebrew-fuse
           # Homebrew 6.0 refuses to load formulae from third-party taps until
@@ -110,81 +108,64 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             MARKETING_VERSION="${{ steps.version.outputs.plainVersion }}" \
             CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
-            REQUIRE_EMBEDDED_NTFS3G=1 \
             build
 
-      - name: Sign app and helper
+      - name: Sign app and FSKit module
         env:
           SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          FSMODULE_PROFILE: ${{ secrets.FSMODULE_PROVISIONING_PROFILE }}
         run: |
           if [ -z "${SIGNING_IDENTITY}" ]; then
-            echo "::error::Missing MACOS_SIGNING_IDENTITY secret — the exact certificate name, e.g. 'Apple Development: you@example.com (TEAMID)'. Find it with: security find-identity -v -p codesigning"
+            echo "::error::Missing MACOS_SIGNING_IDENTITY secret — the exact certificate name. Find it with: security find-identity -v -p codesigning"
+            exit 1
+          fi
+          # The FSKit entitlement is restricted: macOS only honours it with a
+          # provisioning profile for com.appntfs.app.fsmodule inside the appex.
+          if [ -z "${FSMODULE_PROFILE}" ]; then
+            echo "::error::Missing FSMODULE_PROVISIONING_PROFILE secret — the base64 of the provisioning profile for com.appntfs.app.fsmodule (FSKit Module capability)."
             exit 1
           fi
           APP="build/Build/Products/Release/AppNTFS.app"
-          # Inner-to-outer throughout: a nested signature has to be final
-          # before whatever seals it is signed, or the outer seal records a
-          # digest that no longer matches.
-          #
-          # The embedded ntfs-3g binaries come first. Scripts/embed-ntfs-3g.sh
-          # already signed them during the build, but that build ran with
-          # CODE_SIGNING_ALLOWED=NO, so it fell back to an ad-hoc signature
-          # with no Team ID and no hardened runtime. Re-sign them here with the
-          # real identity — dylibs before the executables that load them.
-          # The executables also need Scripts/ntfs-3g.entitlements: they load
-          # macFUSE's libfuse, signed by macFUSE's Team ID, which library
-          # validation would otherwise reject in dyld before main.
+          FSMODULE="${APP}/Contents/Extensions/AppNTFSFileSystem.appex"
+          echo "${FSMODULE_PROFILE}" | base64 --decode > "${FSMODULE}/Contents/embedded.provisionprofile"
+          # Inner-to-outer: a nested signature has to be final before whatever
+          # seals it is signed. The build ran with CODE_SIGNING_ALLOWED=NO, so
+          # everything carries an ad-hoc signature until here.
           for library in "${APP}/Contents/Frameworks/"*.dylib; do
-            [ -f "${library}" ] || continue
             codesign --force --options runtime --timestamp \
               --sign "${SIGNING_IDENTITY}" "${library}"
           done
-          for binary in "${APP}/Contents/Helpers/"*; do
-            [ -f "${binary}" ] || continue
-            codesign --force --options runtime --timestamp \
-              --entitlements Scripts/ntfs-3g.entitlements \
-              --sign "${SIGNING_IDENTITY}" "${binary}"
-          done
-          # Then the helper tool, before the app bundle that embeds it (see
-          # AppNTFSHelper/HelperListenerDelegate's code-signature check — this
-          # signature is what it validates).
           codesign --force --options runtime --timestamp \
-            --sign "${SIGNING_IDENTITY}" \
-            "${APP}/Contents/MacOS/AppNTFSHelper"
+            --entitlements AppNTFSFileSystem/AppNTFSFileSystem.entitlements \
+            --sign "${SIGNING_IDENTITY}" "${FSMODULE}"
           codesign --force --options runtime --timestamp \
-            --sign "${SIGNING_IDENTITY}" \
-            "${APP}"
+            --entitlements AppNTFS/AppNTFS.entitlements \
+            --sign "${SIGNING_IDENTITY}" "${APP}"
           codesign --verify --deep --strict --verbose=2 "${APP}"
 
-      # The embed step degrades to a warning on a developer's machine, and the
-      # app degrades to "ask the user for Homebrew" at runtime — so a release
-      # missing these binaries would build, sign, verify and publish without a
-      # single red mark. Assert on the actual artifact instead.
-      - name: Verify ntfs-3g was embedded
+      # A release missing the library would build and sign fine and then have
+      # the module die in dyld on every Mac. Assert on the actual artifact.
+      - name: Verify libntfs-3g was embedded
         run: |
           APP="build/Build/Products/Release/AppNTFS.app"
-          for binary in ntfs-3g ntfs-3g.probe ntfsfix; do
-            if [ ! -x "${APP}/Contents/Helpers/${binary}" ]; then
-              echo "::error::${binary} is missing from the built app — the embed step did not run."
-              exit 1
-            fi
+          MODULE="${APP}/Contents/Extensions/AppNTFSFileSystem.appex/Contents/MacOS/AppNTFSFileSystem"
+          [ -f "${APP}/Contents/Frameworks/libntfs-3g.91.dylib" ] \
+            || { echo "::error::libntfs-3g is missing from the built app."; exit 1; }
+          # LGPL obligation: the licence has to ship with the library.
+          for licence in COPYING.LIB README.txt; do
+            [ -f "${APP}/Contents/Resources/ntfs-3g/${licence}" ] \
+              || { echo "::error::Resources/ntfs-3g/${licence} is missing."; exit 1; }
           done
-          # GPLv2 obligation: the licence texts have to ship with the binaries.
-          for licence in COPYING COPYING.LIB README.txt; do
-            if [ ! -f "${APP}/Contents/Resources/ntfs-3g/${licence}" ]; then
-              echo "::error::Resources/ntfs-3g/${licence} is missing — the binaries cannot be redistributed without it."
-              exit 1
-            fi
-          done
-          # A load command still pointing at the build machine's Homebrew is a
-          # binary that fails to launch on any other Mac.
-          if otool -L "${APP}/Contents/Helpers/"* \
+          # A load command still pointing at the build machine's Homebrew fails
+          # on any other Mac.
+          if otool -L "${MODULE}" "${APP}/Contents/Frameworks/"*.dylib \
              | grep -E '^\s+(/opt/homebrew|/usr/local)/(opt|Cellar)/'; then
             echo "::error::An embedded binary still links against the build machine's Homebrew."
             exit 1
           fi
-          echo "Embedded ntfs-3g verified:"
-          otool -L "${APP}/Contents/Helpers/ntfs-3g"
+          codesign -d --entitlements - "${APP}/Contents/Extensions/AppNTFSFileSystem.appex" \
+            | grep -q com.apple.developer.fskit.fsmodule \
+            || { echo "::error::The FSKit module lost its entitlement."; exit 1; }
 
       - name: Package
         run: |
