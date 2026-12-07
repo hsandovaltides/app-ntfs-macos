@@ -25,8 +25,8 @@ public struct LogEntry: Sendable, Identifiable, Equatable {
 public final class AppLogger: @unchecked Sendable {
     public static let shared = AppLogger()
 
-    private let osLogger = Logger(subsystem: "com.appntfs.app", category: "general")
-    private let bufferQueue = DispatchQueue(label: "com.appntfs.logger.buffer")
+    private let osLogger = Logger(subsystem: "cl.tides.appntfs.app", category: "general")
+    private let bufferQueue = DispatchQueue(label: "cl.tides.appntfs.logger.buffer")
     private var buffer: [LogEntry] = []
     private let maxEntries = 500
     private var observers: [UUID: AsyncStream<[LogEntry]>.Continuation] = [:]

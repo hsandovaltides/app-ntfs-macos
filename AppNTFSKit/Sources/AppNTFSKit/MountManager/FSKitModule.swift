@@ -3,7 +3,7 @@ import Foundation
 /// AppNTFS's own FSKit module, embedded in the app: the NTFS file system the
 /// volumes end up mounted read-write with.
 public enum FSKitModule {
-    public static let bundleIdentifier = "com.appntfs.app.fsmodule"
+    public static let bundleIdentifier = "cl.tides.appntfs.app.fsmodule"
     /// `FSShortName` in the module's Info.plist, which is also the type name
     /// its mounts report (`statfs`, DiskArbitration's volume kind).
     public static let shortName = "appntfs"

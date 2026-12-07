@@ -22,16 +22,6 @@ cask "appntfs" do
 
   app "AppNTFS.app"
 
-  # Build isn't notarized yet (no Developer ID certificate —
-  # see the project's README). This clears the quarantine flag so it opens
-  # without the "unidentified developer" prompt; it's still the real signed
-  # binary from the release, not a bypass of code-signature verification.
-  # Homebrew 7's steps DSL: no Ruby interpolation here (`appdir` is not a
-  # method in this block); paths use `{{token}}` templates.
-  postflight_steps do
-    run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/AppNTFS.app"]
-  end
-
   # Versions up to 0.1.8 registered a root helper (a LaunchDaemon) that an
   # upgrade leaves behind; removing it needs root, which brew asks for here.
   uninstall launchctl: "com.appntfs.app.helper"

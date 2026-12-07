@@ -1,7 +1,7 @@
 import FSKit
 import os
 
-let log = Logger(subsystem: "com.appntfs.app.fsmodule", category: "fskit")
+let log = Logger(subsystem: "cl.tides.appntfs.app.fsmodule", category: "fskit")
 
 /// Entry point FSKit talks to: recognises NTFS partitions and hands out volumes.
 final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
