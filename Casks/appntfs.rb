@@ -4,8 +4,8 @@ cask "appntfs" do
   # real version `brew upgrade` has no way to tell an outdated install from a
   # current one, and without a checksum Homebrew installs whatever bytes the
   # download produced.
-  version "0.1.10"
-  sha256 "35fc3bee22dcb69d2576d10d28604fee45fdc953911082bd81c0253704c813fd"
+  version "0.1.11"
+  sha256 "f5d4ceaeda563d5387dd471fe6d17b507fbba84960917e493a57facb175c4282"
 
   url "https://github.com/hsandovaltides/app-ntfs-macos/releases/download/v#{version}/AppNTFS.zip"
   name "AppNTFS"
