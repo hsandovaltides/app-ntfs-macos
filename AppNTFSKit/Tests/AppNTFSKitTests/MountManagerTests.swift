@@ -91,7 +91,7 @@ struct MountManagerTests {
     @Test("A module that is switched off is reported without touching the volume")
     func moduleOff() async {
         let runner = FakeProcessRunner(responses: [
-            Self.fsck: Self.result(EINVAL, "Module com.appntfs.app.fsmodule is disabled!"),
+            Self.fsck: Self.result(EINVAL, "Module cl.tides.appntfs.app.fsmodule is disabled!"),
         ])
         let manager = MountManager(runner: runner, mountPointInspector: Self.appleThen("ntfs"))
 

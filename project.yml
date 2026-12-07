@@ -1,6 +1,6 @@
 name: AppNTFS
 options:
-  bundleIdPrefix: com.appntfs
+  bundleIdPrefix: cl.tides.appntfs
   deploymentTarget:
     macOS: "15.0"
 
@@ -26,7 +26,7 @@ targets:
     settings:
       base:
         PRODUCT_NAME: AppNTFSFileSystem
-        PRODUCT_BUNDLE_IDENTIFIER: com.appntfs.app.fsmodule
+        PRODUCT_BUNDLE_IDENTIFIER: cl.tides.appntfs.app.fsmodule
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "6.0"
@@ -75,7 +75,7 @@ targets:
     settings:
       base:
         PRODUCT_NAME: AppNTFS
-        PRODUCT_BUNDLE_IDENTIFIER: com.appntfs.app
+        PRODUCT_BUNDLE_IDENTIFIER: cl.tides.appntfs.app
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "6.0"

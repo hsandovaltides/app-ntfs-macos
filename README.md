@@ -170,20 +170,14 @@ que el workflow compila sin firma y firma después con `codesign`, de adentro
 hacia afuera: las dylibs, después la extensión (con sus entitlements y su
 provisioning profile, que se toma de un secret) y por último la app.
 
-> **Advertencia sobre "Apple Development":** ese tipo de certificado está
-> pensado para *desarrollo local*, no para distribución. Un `.app` firmado
-> así corre bien en la máquina que generó el certificado, pero en **otra**
-> Mac puede directamente no abrir, y el profile de desarrollo de la extensión
-> solo vale en los equipos registrados en él. Distribución realmente portable = cuenta de Apple Developer
-> Program paga + "Developer ID Application" + notarización. Hasta entonces
-> los releases sirven sobre todo para la propia máquina del autor y para
-> pruebas.
+La app se firma con **Developer ID** y se notariza, así que abre en cualquier
+Mac con macOS 15.4 o posterior sin saltear Gatekeeper.
 
 ### Configurar los secrets (una sola vez)
 
-1. Exportá tu certificado de firma desde Keychain Access: buscá
-   "Apple Development: ..." en la categoría "My Certificates", clic derecho
-   → Exportar → formato `.p12`, con una contraseña.
+1. Exportá tu certificado desde Keychain Access: "Developer ID Application: …"
+   en "My Certificates", clic derecho → Exportar → formato `.p12`, con una
+   contraseña.
 2. Codificalo en base64:
    ```sh
    base64 -i Certificados.p12 | pbcopy
@@ -192,55 +186,19 @@ provisioning profile, que se toma de un secret) y por último la app.
    ```sh
    security find-identity -v -p codesigning
    ```
-   (algo como `Apple Development: tu@email.com (4AKKTNTXC4)`).
+   (algo como `Developer ID Application: Nombre (4AKKTNTXC4)`).
 4. En GitHub → Settings → Secrets and variables → Actions, agregá:
    - `MACOS_CERTIFICATE_P12` — el base64 del paso 2.
    - `MACOS_CERTIFICATE_PASSWORD` — la contraseña que le pusiste al `.p12`.
    - `KEYCHAIN_PASSWORD` — cualquier contraseña nueva, solo la usa el
      keychain temporal de CI.
    - `MACOS_SIGNING_IDENTITY` — el nombre exacto del paso 3.
-   - `FSMODULE_PROVISIONING_PROFILE` — el base64 del provisioning profile de
-     `com.appntfs.app.fsmodule` (con la capability "FSKit Module"). Un build
-     firmado localmente lo deja en
-     `AppNTFS.app/Contents/Extensions/AppNTFSFileSystem.appex/Contents/embedded.provisionprofile`;
-     para distribuir, generá uno "Developer ID" en developer.apple.com.
-
-### Notarización (pendiente)
-
-La cuenta paga ya existe; falta crear el certificado "Developer ID
-Application" y el profile Developer ID de la extensión. Después:
-
-1. Repetir los pasos de secrets de arriba con el `.p12` de
-   "Developer ID Application", y agregar tres secrets más:
-   `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` (generada en appleid.apple.com) y
-   `APPLE_TEAM_ID`.
-2. En `release.yml`, después del paso "Sign app and FSKit module" y **antes** de
-   "Package":
-
-   ```yaml
-   - name: Notarize
-     env:
-       APPLE_ID: ${{ secrets.APPLE_ID }}
-       APPLE_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-     run: |
-       APP="build/Build/Products/Release/AppNTFS.app"
-       # notarytool sube un archivo, no un bundle: se zipea, se envía y se
-       # grapa el ticket al .app original (no al zip).
-       ditto -c -k --sequesterRsrc --keepParent "${APP}" notarize.zip
-       xcrun notarytool submit notarize.zip --wait \
-         --apple-id "${APPLE_ID}" \
-         --password "${APPLE_PASSWORD}" \
-         --team-id "${APPLE_TEAM_ID}"
-       xcrun stapler staple "${APP}"
-       xcrun stapler validate "${APP}"
-   ```
-
-   El "Package" que sigue vuelve a comprimir el `.app` ya grapado, así que el
-   zip publicado lleva el ticket adentro.
-3. Con eso se puede borrar el `postflight` de `Casks/appntfs.rb` que limpia la
-   cuarentena, y el `caveats` que avisa de la firma de desarrollo — dejan de
-   hacer falta.
+   - `FSMODULE_PROVISIONING_PROFILE` — el base64 del provisioning profile
+     **Developer ID** de `cl.tides.appntfs.app.fsmodule` (capability "FSKit
+     Module"), creado en developer.apple.com → Profiles.
+   - `APPLE_ID` — el Apple ID de la cuenta de desarrollador.
+   - `APPLE_APP_SPECIFIC_PASSWORD` — contraseña específica de app creada en
+     account.apple.com, para `notarytool`.
 
 ### Qué corre antes del release
 
@@ -278,8 +236,7 @@ commitea el cambio en cada release, así que no hay que tocarlas a mano.
 > (había que hacer `brew reinstall`, o `--greedy`), y Homebrew instalaba los
 > bytes que viniera que llegaran sin verificar nada.
 
-El cask le saca el atributo de cuarentena automáticamente (la app sigue firmada,
-solo no está notarizada — ver "Distribución" arriba). No instala ninguna
+La app está notarizada, así que el cask no toca la cuarentena ni instala ninguna
 dependencia: la extensión NTFS y libntfs-3g vienen dentro de la app.
 
 La app además consulta `releases/latest` de la API pública de GitHub al arrancar

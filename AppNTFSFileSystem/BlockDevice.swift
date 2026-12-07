@@ -50,7 +50,7 @@ final class BlockDevice {
 /// A mounted libntfs-3g volume. Every call goes through `queue`: libntfs-3g
 /// is not thread-safe, and FSKit calls in from many threads.
 final class NTFSHandle: @unchecked Sendable {
-    let queue = DispatchQueue(label: "com.appntfs.app.fsmodule.volume")
+    let queue = DispatchQueue(label: "cl.tides.appntfs.app.fsmodule.volume")
     let pointer: OpaquePointer
     let readOnly: Bool
     private let device: BlockDevice

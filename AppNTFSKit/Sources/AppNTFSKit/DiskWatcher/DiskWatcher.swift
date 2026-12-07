@@ -44,7 +44,7 @@ public final class DiskWatcher: @unchecked Sendable {
                 .handleDiskDisappeared(disk)
         }, context)
 
-        DASessionSetDispatchQueue(session, DispatchQueue(label: "com.appntfs.diskwatcher"))
+        DASessionSetDispatchQueue(session, DispatchQueue(label: "cl.tides.appntfs.diskwatcher"))
     }
 
     public func stop() {
